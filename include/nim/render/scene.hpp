@@ -748,7 +748,7 @@ private:
     struct PipelineJob {
         D3D12_GRAPHICS_PIPELINE_STATE_DESC desc{};
         ComPtr<ID3D12RootSignature> root;
-        std::vector<uint8_t> vs, ps;
+        std::vector<uint8_t> vs, ps, gs;
         std::vector<D3D12_INPUT_ELEMENT_DESC> elements;
         std::vector<std::string> names;
         std::string context;

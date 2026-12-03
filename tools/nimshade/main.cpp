@@ -18,6 +18,7 @@
 //            [--no-froxel-history] (compare per-frame density without reprojection)
 //            [--dump-lighting] (light/depth/sky/froxel buffers and camera metadata)
 #include "sampler.hpp"
+#include "map_export.hpp"
 #include "nim/content/animation.hpp"
 #include "nim/content/object_channels.hpp"
 #include "nim/core/package_manager.hpp"
@@ -506,7 +507,10 @@ int run(int argc, char** argv) {
             }
             for (const auto& [slot, v] : weather_channels) std::println("  global channel {} = {:.3g}", slot, v);
         }
-        const auto focus = look_arg ? std::array<float, 3>{look_arg->x, look_arg->y, look_arg->z} :
+        // The map export numbers meshes by their order here, which follows the focus: keep the
+        // map's own focus in both of its runs (dump and bake) whatever the bake camera is.
+        const bool map_export_run = std::getenv("NIM_MAP_EXPORT_DUMP") || std::getenv("NIM_MAP_BAKE_DIR");
+        const auto focus = map_export_run ? map_focus(map) : look_arg ? std::array<float, 3>{look_arg->x, look_arg->y, look_arg->z} :
                            eye_arg ? std::array<float, 3>{eye_arg->x, eye_arg->y, eye_arg->z} : map_focus(map);
         auto region = map_region(map, focus, map_radius);
         size_t in_region = 0;
@@ -595,6 +599,12 @@ int run(int argc, char** argv) {
             } else for (const auto& probe : map_cubemaps) region_cubemaps.push_back(&probe);
             std::println("cubemap volumes: {} of {} authored volumes selected (view culling at draw time)", region_cubemaps.size(), map_cubemaps.size());
         }
+        // Whole-map FBX export bake (tools/fbx/map_export.py): only the meshes on this atlas page.
+        std::optional<map_export::Bake> map_bake;
+        if (const char* dir = std::getenv("NIM_MAP_BAKE_DIR")) {
+            map_bake.emplace(dir);
+            std::println("map bake: {} meshes on page {}", map_bake->meshes(), dir);
+        }
         // Prepared on every core (one forked PackageManager per thread), then added in order.
         const size_t jobs = terrain.size() + region.size();
         std::vector<std::optional<PreparedMesh>> prepared(jobs);
@@ -604,6 +614,7 @@ int run(int argc, char** argv) {
             std::atomic<size_t> next{0};
             auto work = [&](PackageManager& wpm) {
                 for (size_t j; (j = next.fetch_add(1)) < jobs;) {
+                    if (map_bake && !map_bake->has(j)) continue;
                     try {
                         const size_t r = j - terrain.size();
                         if (j < terrain.size()) prepared[j] = prepare_terrain(wpm, *terrain[j], layouts, &cache);
@@ -629,6 +640,21 @@ int run(int argc, char** argv) {
             work(pm);
             for (auto& t : threads) t.join();
             prep_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - ta).count();
+        }
+        // Whole-map FBX export (tools/fbx/map_export.py): dump the geometry, or bake one atlas page.
+        static constexpr std::array<float, 12> kIdentityRows{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0};
+        if (const char* dir = std::getenv("NIM_MAP_EXPORT_DUMP")) {
+            std::vector<map_export::Source> sources(jobs);
+            for (size_t j = 0; j < jobs; ++j) {
+                if (!prepared[j]) continue;
+                const size_t r = j - terrain.size();
+                sources[j] = j < terrain.size() ? map_export::Source{'t', &*prepared[j], std::span(&kIdentityRows, 1)}
+                                                : map_export::Source{r < static_count ? 's' : 'e', &*prepared[j], region[r].rows};
+            }
+            for (size_t j = 0; j < jobs; ++j)
+                if (!prepared[j]) std::println("  export skipped {}: {}", j < terrain.size() ? terrain[j]->tag.str() : region[j - terrain.size()].mesh.str(), errors[j]);
+            map_export::dump(dir, prepared, sources, layouts);
+            return 0;
         }
         if (std::getenv("NIM_LOD_AUDIT")) {  // diagnostics: the LOD mask patterns of the static meshes' opaque groups
             std::map<std::string, std::pair<size_t, std::string>> patterns;
@@ -689,11 +715,14 @@ int run(int argc, char** argv) {
                     std::println("mesh {} at ({:.1f} {:.1f} {:.1f})", what, region[j - terrain.size()].rows.empty() ? 0.0f : region[j - terrain.size()].rows[0][3],
                                  region[j - terrain.size()].rows.empty() ? 0.0f : region[j - terrain.size()].rows[0][7],
                                  region[j - terrain.size()].rows.empty() ? 0.0f : region[j - terrain.size()].rows[0][11]);
+                if (map_bake && (!prepared[j] || !map_bake->apply(*prepared[j], j))) continue;
                 if (!prepared[j]) throw std::runtime_error(errors[j]);
                 if (is_terrain) scene.add_mesh(gpu, std::move(*prepared[j]), layouts, std::span(&identity, 1));
                 else {
                     const auto& model = region[j - terrain.size()];
-                    scene.add_mesh(gpu, std::move(*prepared[j]), layouts, model.rows, model.sky_order);
+                    // A map bake draws each mesh once, at its first placement.
+                    const auto rows = map_bake ? std::span(model.rows).first(std::min<size_t>(1, model.rows.size())) : std::span(model.rows);
+                    scene.add_mesh(gpu, std::move(*prepared[j]), layouts, rows, map_bake ? std::span<const float>{} : std::span<const float>(model.sky_order));
                     if (j - terrain.size() >= static_count && model.sky_order.empty()) ++entity_models_loaded;
                 }
                 prepared[j].reset();

@@ -2361,7 +2361,9 @@ void StaticMeshScene::add_mesh_parts(Gpu& gpu, PreparedMesh&& mesh, const std::v
         t2 = arena_.upload(gpu, data.data(), data.size());
     }
     uint32_t cull = UINT32_MAX;
-    if (!mesh.projected_decals && (!mesh.dynamic || (!dynamic_ && sky_order.empty() && adding_actor_ < 0))) {
+    // Texture-space bakes draw every placement, whatever the camera sees (map export, 3.143).
+    const bool bake = std::any_of(mesh.groups.begin(), mesh.groups.end(), [](const auto& g) { return !g.bake_gs.empty(); });
+    if (!bake && !mesh.projected_decals && (!mesh.dynamic || (!dynamic_ && sky_order.empty() && adding_actor_ < 0))) {
         CullGroup group;
         group.dynamic = mesh.dynamic;
         group.patrol_start = mesh.patrol_start;
@@ -2952,7 +2954,8 @@ void StaticMeshScene::add_mesh_parts(Gpu& gpu, PreparedMesh&& mesh, const std::v
             job->desc.pRootSignature = job->root.Get();
             job->desc.VS = {job->vs.data(), job->vs.size()};
             job->desc.PS = {job->ps.data(), job->ps.size()};
-            job->desc.GS = {};
+            if (desc.GS.BytecodeLength) job->gs.assign(g.bake_gs.begin(), g.bake_gs.end());  // texture-space bakes only
+            job->desc.GS = {job->gs.data(), job->gs.size()};
             job->desc.InputLayout = {job->elements.data(), UINT(job->elements.size())};
             job->context = std::move(context);
             ComPtr<ID3D12Device> device(dev);
@@ -2971,8 +2974,7 @@ void StaticMeshScene::add_mesh_parts(Gpu& gpu, PreparedMesh&& mesh, const std::v
             return std::format("VS in:{}; layout {}:{}", vs_in, g.input_layout, layout);
         };
         if (!g.bake_gs.empty()) {
-            ProfileScope profile_create("add.pso.create");
-            pipeline_hr = dev->CreateGraphicsPipelineState(&pd, IID_PPV_ARGS(&item.pso));
+            pso_future = compile(pd, layout_context());  // its own PSO, never shared
         } else if (auto existing = shared_pipelines.find(pipeline_key); existing != shared_pipelines.end()) {
             pso_future = existing->second;
         } else {

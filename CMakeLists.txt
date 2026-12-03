@@ -87,7 +87,7 @@ else()
 endif()
 
 # ---- nimshade: headless shading test -----------------------------------------
-add_executable(nimshade tools/nimshade/main.cpp)
+add_executable(nimshade tools/nimshade/main.cpp tools/nimshade/map_export.cpp)
 target_link_libraries(nimshade PRIVATE nim_render windowscodecs ole32 dbghelp winmm)
 
 # ---- nimfbx_extract: dynamic model + clip -> asset.json for tools/fbx -----------
