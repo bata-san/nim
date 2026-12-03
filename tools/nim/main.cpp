@@ -1017,6 +1017,7 @@ public:
         std::shared_ptr<const MapWeather> weather;  // the map's world channel controllers
         std::shared_ptr<const MapAtmosphere> atmosphere;  // the map's sky lookups and sun path
         std::shared_ptr<const MapAudio> audio;  // the map's ambient sound emitters
+        std::shared_ptr<const std::vector<MapLandmark>> landmarks;
         std::shared_ptr<const std::vector<MapEventPreview>> events;
         std::shared_ptr<const std::vector<PreparedEventTrack>> event_tracks;
         std::map<std::string, size_t> failures;  // reason -> count
@@ -1137,6 +1138,7 @@ private:
         std::optional<MapEntities> entities;
         TagHash entities_bubble;
         std::vector<MapStart> starts;
+        std::shared_ptr<const std::vector<MapLandmark>> landmarks;
         for (;;) {
             Request req;
             bool list = false;
@@ -1193,6 +1195,21 @@ private:
                     }
                     entities.reset();
                     starts = find_map_starts(*pm, *layout);
+                    auto names = load_map_landmarks(*pm, layout->node_tables);
+                    if (names.empty() && req.activity.is_none()) {
+                        // Borrow the labels from a mode on this bubble without loading its objects.
+                        for (const auto& mode : maps_) {
+                            if (mode.activity.is_none() || mode.bubble != req.bubble) continue;
+                            try {
+                                const auto mode_tables = load_activity_node_tables(*pm, mode.activity, mode.bubble_name, mode.activity_map);
+                                names = load_map_landmarks(*pm, mode_tables);
+                            } catch (const std::exception&) {
+                                continue;
+                            }
+                            if (!names.empty()) break;
+                        }
+                    }
+                    landmarks = std::make_shared<const std::vector<MapLandmark>>(std::move(names));
                 }
                 profile_layout.stop();
                 ProfileScope profile_entities("map.entities");
@@ -1316,6 +1333,7 @@ private:
                     std::lock_guard lk(m_);
                     if (generation_ != req.generation) continue;
                     progress_.total = jobs.size();
+                    progress_.landmarks = landmarks;
                     progress_.events = events;
                     progress_.event_tracks = event_tracks;
                     progress_.center = center;
@@ -1655,6 +1673,8 @@ public:
         std::array<float, 3> center{};
         float typical = 0;              // Progress::typical
         std::optional<MapStart> start;  // Progress::start
+        bool show_landmarks = true;
+        std::shared_ptr<const std::vector<MapLandmark>> landmarks;
         uint64_t preview = 0;
         std::shared_ptr<const std::vector<MapEventPreview>> events;
     };
@@ -2116,6 +2136,7 @@ public:
             map.event_filter[0] = 0;
         }
         map.preview = 0;
+        map.landmarks.reset();
         map.generation = map_worker.request(m, center, whole ? 1e9f : map.radius, kMapTextureCaps[map.texture_cap], 0);
         loading.reset();  // a live mesh still being prepared is discarded when it arrives
         map_add_failures.clear();
@@ -2185,6 +2206,7 @@ public:
         map.center = pr.center;
         map.typical = pr.typical;
         map.start = pr.start;
+        if (pr.landmarks) map.landmarks = pr.landmarks;
         if (pr.events) map.events = pr.events;
         if (pr.weather && map_weather != pr.weather) {
             map_weather = pr.weather;
@@ -2482,6 +2504,54 @@ public:
         dl->PopClipRect();
         const std::string status = ui::trf(ui::S::AiHud, ai.sim->agents().size(), ai.actors.shown(), ai.sim->time());
         hud_text(dl, {origin.x + 10 * sc, origin.y + size.y - 2 * ImGui::GetTextLineHeight() - 12 * sc}, IM_COL32(255, 210, 120, 230), status.c_str());
+    }
+
+    void draw_landmarks(ImDrawList* dl, ImVec2 origin, ImVec2 size, float top, float sc, const ViewMatrices& vm) {
+        if (!map.show_landmarks || !map.landmarks || map.landmarks->empty() || !catalog || !catalog->strings_ready) return;
+        const auto locale = ui::lang() == ui::Lang::Ja ? TextLanguage::Japanese :
+                            ui::lang() == ui::Lang::Ko ? TextLanguage::Korean : TextLanguage::English;
+        struct Label {
+            const char* text;
+            ImVec2 anchor, min, max;
+            float distance_squared;
+            bool drawn = false;
+        };
+        const float pad = 4 * sc;
+        const float line = ImGui::GetTextLineHeight();
+        std::vector<Label> labels;
+        labels.reserve(map.landmarks->size());
+        for (const auto& landmark : *map.landmarks) {
+            const auto& p = landmark.position;
+            if (map.radius < MapView::kUnlimited &&
+                std::hypot(p[0] - map.center[0], p[1] - map.center[1], p[2] - map.center[2]) > map.radius) continue;
+            const V3 rel = V3{p[0], p[1], p[2]} - vm.eye;
+            const float depth = dot(rel, vm.fwd);
+            if (depth < 0.05f) continue;
+            const float x = dot(rel, vm.right) * vm.fx / depth;
+            const float y = dot(rel, vm.up) * vm.fy / depth;
+            if (std::abs(x) >= 1 || std::abs(y) >= 1) continue;
+            const std::string& localized = text(landmark.name, size_t(locale));
+            const std::string& label = localized.empty() ? text(landmark.name, size_t(TextLanguage::English)) : localized;
+            if (label.empty()) continue;
+            const ImVec2 anchor{origin.x + (x + 1) * size.x * 0.5f, origin.y + (1 - y) * size.y * 0.5f};
+            const float half_width = ImGui::CalcTextSize(label.c_str()).x * 0.5f + pad;
+            const ImVec2 min{anchor.x - half_width, anchor.y - line - 3 * pad};
+            const ImVec2 max{anchor.x + half_width, anchor.y - pad};
+            if (min.x < origin.x || max.x > origin.x + size.x || min.y < origin.y + top ||
+                anchor.y >= origin.y + size.y - 2 * line) continue;
+            labels.push_back({label.c_str(), anchor, min, max, dot(rel, rel)});
+        }
+        std::ranges::sort(labels, {}, &Label::distance_squared);
+        for (auto& label : labels) {
+            if (std::ranges::any_of(labels, [&](const Label& other) {
+                    return other.drawn && label.min.x < other.max.x && label.max.x > other.min.x &&
+                           label.min.y < other.anchor.y && label.anchor.y > other.min.y;
+                })) continue;
+            label.drawn = true;
+            dl->AddRectFilled(label.min, label.max, IM_COL32(12, 16, 22, 210), 3 * sc);
+            dl->AddText({label.min.x + pad, label.min.y + pad}, IM_COL32_WHITE, label.text);
+            dl->AddCircleFilled(label.anchor, 2 * sc, IM_COL32_WHITE);
+        }
     }
 
     std::map<std::string, size_t> map_add_failures;
@@ -4065,6 +4135,7 @@ public:
         if (ImGui::Button(icon(ico::Tune).c_str())) ImGui::OpenPopup("tune");
         ImGui::SetItemTooltip(ui::tr(ui::S::LightExposure));
         if (ImGui::BeginPopup("tune")) {
+            if (map_scene) ImGui::Checkbox(ui::tr(ui::S::MapLandmarks), &map.show_landmarks);
             ImGui::SliderFloat(ui::tr(ui::S::Exposure), &light.exposure, 0.1f, 4.0f, "%.2f", ImGuiSliderFlags_Logarithmic);
             ImGui::SliderAngle(ui::tr(ui::S::SunAzimuth), &light.sun_azimuth, -180, 180);
             ImGui::SliderAngle(ui::tr(ui::S::SunElevation), &light.sun_elevation, -10, 90);
@@ -4251,6 +4322,7 @@ public:
         if (scene.loaded() && map_scene) draw_ai_overlay(dl, origin, size, sc);
         if (scene.loaded() && map_scene) {
             const ViewMatrices vm = make_view(current_view());
+            draw_landmarks(dl, origin, size, bar_h + 2 * ImGui::GetTextLineHeight() + 6 * sc, sc, vm);
             std::string hud = std::format("{}   {} meshes   {} instances   ({:.0f}, {:.0f}, {:.0f})   GAME SHADING", map.name,
                                           scene.mesh_count(), scene.instance_count(), vm.eye.x, vm.eye.y, vm.eye.z);
             hud_text(dl, {origin.x + 10 * sc, origin.y + size.y - ImGui::GetTextLineHeight() - 8 * sc},

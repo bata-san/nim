@@ -686,6 +686,42 @@ std::vector<const MapCubemap*> map_cubemap_region(const std::vector<MapCubemap>&
     return out;
 }
 
+std::vector<MapLandmark> load_map_landmarks(PackageManager& pm, std::span<const TagHash> node_tables) {
+    constexpr uint32_t kLandmarkComponent = 0x8080B5BC;
+    constexpr size_t kNodeSize = 0x90;
+    std::vector<MapLandmark> out;
+    std::set<std::pair<uint32_t, std::array<float, 3>>> seen;
+    for (const TagHash table : node_tables) {
+        try {
+            const auto data = pm.read(table);
+            const TagReader r(data);
+            const auto nodes = r.vec_at(0x08);
+            if (nodes.count == 0 || nodes.data > data.size() ||
+                nodes.count > (data.size() - nodes.data) / kNodeSize) continue;
+            for (size_t i = 0; i < nodes.count; ++i) {
+                const size_t node = nodes.data + i * kNodeSize;
+                for (size_t link = node + 0x78; link <= data.size() - 8;) {
+                    const auto offset = r.u64_at(link);
+                    if (offset < 8 || offset > data.size() - link - 8) break;
+                    link += size_t(offset);
+                    if (r.u32_at(link - 4) != kLandmarkComponent || data.size() - link < 0x28) continue;
+                    // The name at component payload +0x24 labels the region targeted by this node.
+                    const uint32_t name = r.u32_at(link + 0x24);
+                    if (!name || name == 0x811C9DC5u || name == 0xFFFFFFFFu) continue;
+                    MapLandmark marker{.name = name};
+                    r.copy_at(node + 0x10, marker.position);
+                    if (std::ranges::all_of(marker.position, [](float n) { return std::isfinite(n); }) &&
+                        seen.emplace(name, marker.position).second)
+                        out.push_back(marker);
+                }
+            }
+        } catch (const std::exception&) {
+            // An unreadable node table need not prevent labels from other tables.
+        }
+    }
+    return out;
+}
+
 std::vector<MapStart> load_map_starts(PackageManager& pm, const MapLayout& map) {
     std::vector<MapStart> out;
     for (TagHash t : map.node_tables) {

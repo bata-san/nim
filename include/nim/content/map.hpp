@@ -141,6 +141,13 @@ struct MapLayout {
     bool hidden(uint64_t node, bool fx) const { return hidden_nodes.contains(node) || (fx && hidden_fx_nodes.contains(node)); }
 };
 MapLayout load_map_layout(PackageManager& pm, TagHash bubble, std::span<const TagHash> additional_tables = {});
+
+struct MapLandmark {
+    std::array<float, 3> position{};
+    uint32_t name = 0;  // localized string hash
+};
+std::vector<MapLandmark> load_map_landmarks(PackageManager& pm, std::span<const TagHash> node_tables);
+
 std::vector<MapDecal> load_map_decals(PackageManager& pm, const MapLayout& map);
 std::vector<MapDecalVolumes> load_map_decal_volumes(PackageManager& pm, const MapLayout& map,
                                                   std::array<float, 3> center, float radius);
