@@ -6,6 +6,7 @@
 #include "nim/core/tag_reader.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstring>
 #include <format>
@@ -686,11 +687,69 @@ std::vector<const MapCubemap*> map_cubemap_region(const std::vector<MapCubemap>&
     return out;
 }
 
+namespace {
+// The landmark trigger is a Havok TAG0 compound. ITEM records address objects relative to DATA.
+std::vector<std::vector<std::array<float, 4>>> landmark_hulls(const BinaryReader& r) {
+    struct Range { size_t begin = 0, end = 0; };
+    auto section = [&](Range range, uint32_t id) -> Range {
+        for (size_t p = range.begin; p <= range.end && range.end - p >= 8;) {
+            const size_t size = std::byteswap(r.u32_at(p)) & 0x3FFFFFFFu;
+            if (size < 8 || size > range.end - p) break;
+            if (r.u32_at(p + 4) == id) return {p + 8, p + size};
+            p += size;
+        }
+        return {};
+    };
+    const Range tag = section({0x40, r.size()}, 0x30474154);  // TAG0
+    const Range data = section(tag, 0x41544144);              // DATA
+    const Range index = section(tag, 0x58444E49);             // INDX
+    const Range items = section(index, 0x4D455449);           // ITEM
+    if (!data.begin || !items.begin) return {};
+    auto item = [&](uint32_t id, uint32_t type, size_t stride) -> Range {
+        if (!id || id >= (items.end - items.begin) / 12) return {};
+        const size_t record = items.begin + size_t(id) * 12;
+        if (r.u32_at(record) != type) return {};
+        const size_t offset = r.u32_at(record + 4), count = r.u32_at(record + 8);
+        if (offset > data.end - data.begin || !count || count > (data.end - data.begin - offset) / stride) return {};
+        const size_t start = data.begin + offset;
+        return {start, start + count * stride};
+    };
+    const Range compound = item(3, 0x10000228, 0x50);
+    if (!compound.begin) return {};
+    constexpr size_t instance_size = 0x70;
+    const Range instances = item(r.u32_at(compound.begin + 0x48), 0x20000239, instance_size);
+    if (!instances.begin) return {};
+    std::vector<std::vector<std::array<float, 4>>> hulls;
+    for (size_t inst = instances.begin; inst < instances.end; inst += instance_size) {
+        const Range hull = item(r.u32_at(inst + 0x50), 0x1000021E, 0x44);
+        if (!hull.begin) return {};
+        const Range faces = item(r.u32_at(hull.begin + 0x40), 0x2000001B, 16);
+        if (!faces.begin || faces.end - faces.begin < 4 * 16) return {};
+        const auto transform = r.read_at<std::array<float, 16>>(inst);
+        const auto scale = r.read_at<std::array<float, 3>>(inst + 0x40);
+        if (!std::ranges::all_of(scale, [](float n) { return std::isfinite(n) && n != 0; })) return {};
+        auto& planes = hulls.emplace_back();
+        for (size_t p = faces.begin; p < faces.end; p += 16) {
+            const auto plane = r.read_at<std::array<float, 4>>(p);
+            std::array<float, 4> local{0, 0, 0, plane[3]};
+            for (size_t a = 0; a < 3; ++a) {
+                for (size_t b = 0; b < 3; ++b)
+                    local[a] += transform[b * 4 + a] * plane[b] / scale[b];
+                local[3] -= local[a] * transform[12 + a];
+            }
+            if (!std::ranges::all_of(local, [](float n) { return std::isfinite(n); })) return {};
+            planes.push_back(local);
+        }
+    }
+    return hulls;
+}
+} // namespace
+
 std::vector<MapLandmark> load_map_landmarks(PackageManager& pm, std::span<const TagHash> node_tables) {
     constexpr uint32_t kLandmarkComponent = 0x8080B5BC;
     constexpr size_t kNodeSize = 0x90;
     std::vector<MapLandmark> out;
-    std::set<std::pair<uint32_t, std::array<float, 3>>> seen;
+    std::set<std::tuple<uint32_t, std::array<float, 3>, TagHash>> seen;
     for (const TagHash table : node_tables) {
         try {
             const auto data = pm.read(table);
@@ -704,15 +763,39 @@ std::vector<MapLandmark> load_map_landmarks(PackageManager& pm, std::span<const 
                     const auto offset = r.u64_at(link);
                     if (offset < 8 || offset > data.size() - link - 8) break;
                     link += size_t(offset);
-                    if (r.u32_at(link - 4) != kLandmarkComponent || data.size() - link < 0x28) continue;
-                    // The name at component payload +0x24 labels the region targeted by this node.
+                    if (r.u32_at(link - 4) != kLandmarkComponent || data.size() - link < 0x68) continue;
+                    // The localized name and the WideHash of the Havok trigger at payload +0x58.
                     const uint32_t name = r.u32_at(link + 0x24);
                     if (!name || name == 0x811C9DC5u || name == 0xFFFFFFFFu) continue;
+                    const auto shape_tag = resolve_wide_hash(pm, r.u32_at(link + 0x58), r.u64_at(link + 0x60));
+                    if (!shape_tag) continue;
+                    const Entry* shape_entry = pm.entry(*shape_tag);
+                    if (!shape_entry || shape_entry->type != 11 || shape_entry->reference != 0x8080A337) continue;
                     MapLandmark marker{.name = name};
                     r.copy_at(node + 0x10, marker.position);
-                    if (std::ranges::all_of(marker.position, [](float n) { return std::isfinite(n); }) &&
-                        seen.emplace(name, marker.position).second)
-                        out.push_back(marker);
+                    const float scale = r.f32_at(node + 0x1C);
+                    if (!std::isfinite(scale) || scale == 0 ||
+                        !std::ranges::all_of(marker.position, [](float n) { return std::isfinite(n); }) ||
+                        !seen.emplace(name, marker.position, *shape_tag).second) continue;
+                    const auto shape_bytes = pm.read(*shape_tag);
+                    const BinaryReader shape(shape_bytes);
+                    if (shape.size() < 0x10C || shape.u32_at(0x44) != 0x30474154u ||  // TAG0
+                        shape.u32_at(0x5C) != 0x41544144u) continue;  // DATA
+                    shape.copy_at(0xF0, marker.lo);
+                    shape.copy_at(0x100, marker.hi);
+                    const auto transform = read_quat_transform(r, node);
+                    float volume = 1;
+                    for (size_t a = 0; a < 3; ++a) {
+                        volume *= std::max(0.0f, marker.hi[a] - marker.lo[a]) * std::abs(scale);
+                        for (size_t b = 0; b < 3; ++b)
+                            marker.to_local[a * 3 + b] = transform[a * 4 + b] / scale;
+                    }
+                    if (std::isfinite(volume) && volume > 0 &&
+                        std::ranges::all_of(marker.to_local, [](float n) { return std::isfinite(n); })) {
+                        marker.bounds_volume = volume;
+                        marker.hulls = landmark_hulls(shape);
+                        out.push_back(std::move(marker));
+                    }
                 }
             }
         } catch (const std::exception&) {
@@ -720,6 +803,30 @@ std::vector<MapLandmark> load_map_landmarks(PackageManager& pm, std::span<const 
         }
     }
     return out;
+}
+
+uint32_t map_landmark_at(std::span<const MapLandmark> landmarks, const std::array<float, 3>& position) {
+    const MapLandmark* best = nullptr;
+    for (const auto& landmark : landmarks) {
+        if (best && landmark.bounds_volume >= best->bounds_volume) continue;
+        const std::array delta{position[0] - landmark.position[0], position[1] - landmark.position[1],
+                               position[2] - landmark.position[2]};
+        std::array<float, 3> point{};
+        bool inside = true;
+        for (size_t a = 0; a < 3 && inside; ++a) {
+            const auto* axis = &landmark.to_local[a * 3];
+            point[a] = axis[0] * delta[0] + axis[1] * delta[1] + axis[2] * delta[2];
+            inside = point[a] >= landmark.lo[a] && point[a] <= landmark.hi[a];
+        }
+        if (inside && !landmark.hulls.empty())
+            inside = std::ranges::any_of(landmark.hulls, [&](const auto& hull) {
+                return std::ranges::all_of(hull, [&](const auto& plane) {
+                    return plane[0] * point[0] + plane[1] * point[1] + plane[2] * point[2] + plane[3] <= 0;
+                });
+            });
+        if (inside) best = &landmark;
+    }
+    return best ? best->name : 0;
 }
 
 std::vector<MapStart> load_map_starts(PackageManager& pm, const MapLayout& map) {

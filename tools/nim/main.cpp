@@ -1023,10 +1023,10 @@ public:
         std::map<std::string, size_t> failures;  // reason -> count
     };
 
-    void start(const fs::path& install) {
+    void start(std::unique_ptr<PackageManager> packages, const std::vector<std::vector<InputElement>>& layouts) {
         stop();
         quit_ = false;
-        thread_ = std::thread([this, install] { run(install); });
+        thread_ = std::thread([this, pm = std::move(packages), layouts]() mutable { run(std::move(pm), layouts); });
     }
     void stop() {
         {
@@ -1103,17 +1103,7 @@ private:
         uint32_t bubble_name = 0, activity_map = 0;
         uint64_t preview = 0;
     };
-    void run(fs::path install) {
-        std::unique_ptr<PackageManager> pm;
-        try {
-            pm = std::make_unique<PackageManager>(install);
-            pm->build_hash64_index();
-        } catch (const std::exception& ex) {
-            std::lock_guard lk(m_);
-            list_error_ = ex.what();
-            listed_ = true;
-            return;
-        }
+    void run(std::unique_ptr<PackageManager> pm, const std::vector<std::vector<InputElement>>& layouts) {
         std::optional<MapLayout> layout;
         TagHash layout_activity;
         uint32_t layout_activity_map = 0;
@@ -1121,15 +1111,6 @@ private:
         std::shared_ptr<const std::vector<MapEventPreview>> events;
         std::shared_ptr<const std::vector<PreparedEventTrack>> event_tracks;
         std::optional<PrepareCache> cache;
-        std::vector<std::vector<InputElement>> layouts;
-        try {
-            layouts = load_input_layouts(*pm);
-        } catch (const std::exception& ex) {
-            std::lock_guard lk(m_);
-            list_error_ = ex.what();
-            listed_ = true;
-            return;
-        }
         std::vector<std::unique_ptr<PackageManager>> helpers;
         std::shared_ptr<const MapWeather> weather;
         std::shared_ptr<const MapAtmosphere> atmosphere;
@@ -1891,7 +1872,7 @@ public:
             catalog = std::make_unique<Catalog>();
             loader = std::thread(load_catalog, dir, catalog.get());
             worker.start(dir, gpu.device(), layouts);
-            map_worker.start(dir);
+            map_worker.start(pm->fork(), layouts);
             map = MapView{};
             map_scene = false;
             if (ambient_audio) ambient_audio->clear();
@@ -2310,12 +2291,12 @@ public:
     } ai;
     std::vector<std::future<AiPrepared>> ai_discarded;  // preparations of maps left since
 
-    static AiPrepared prepare_ai(fs::path dir, TagHash activity) {
+    static AiPrepared prepare_ai(std::unique_ptr<PackageManager> packages, TagHash activity) {
         AiPrepared out;
         out.activity = activity;
         const auto t0 = std::chrono::steady_clock::now();
         try {
-            PackageManager pm(dir);
+            auto& pm = *packages;
             pm.build_hash64_index();
             const ActorSources sources = index_actor_sources(pm);
             out.gameplay = std::make_shared<MapGameplay>(load_map_gameplay(pm, activity));
@@ -2365,7 +2346,7 @@ public:
         if (!ai.enabled && !ai.sim) return;
         if (!ai.sim && !ai.pending.valid() && !ai.failed) {
             ai.activity = map.activity;
-            ai.pending = std::async(std::launch::async, prepare_ai, install, map.activity);
+            ai.pending = std::async(std::launch::async, prepare_ai, pm->fork(), map.activity);
             info(ui::trf(ui::S::LogAiPreparing, map.activity.str()));
         }
         if (ai.pending.valid() && ai.pending.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
@@ -2506,52 +2487,15 @@ public:
         hud_text(dl, {origin.x + 10 * sc, origin.y + size.y - 2 * ImGui::GetTextLineHeight() - 12 * sc}, IM_COL32(255, 210, 120, 230), status.c_str());
     }
 
-    void draw_landmarks(ImDrawList* dl, ImVec2 origin, ImVec2 size, float top, float sc, const ViewMatrices& vm) {
-        if (!map.show_landmarks || !map.landmarks || map.landmarks->empty() || !catalog || !catalog->strings_ready) return;
+    const std::string& current_location(V3 eye) {
+        static const std::string empty;
+        if (!map.landmarks) return empty;
+        const uint32_t name = map_landmark_at(*map.landmarks, {eye.x, eye.y, eye.z});
+        if (!name) return empty;
         const auto locale = ui::lang() == ui::Lang::Ja ? TextLanguage::Japanese :
                             ui::lang() == ui::Lang::Ko ? TextLanguage::Korean : TextLanguage::English;
-        struct Label {
-            const char* text;
-            ImVec2 anchor, min, max;
-            float distance_squared;
-            bool drawn = false;
-        };
-        const float pad = 4 * sc;
-        const float line = ImGui::GetTextLineHeight();
-        std::vector<Label> labels;
-        labels.reserve(map.landmarks->size());
-        for (const auto& landmark : *map.landmarks) {
-            const auto& p = landmark.position;
-            if (map.radius < MapView::kUnlimited &&
-                std::hypot(p[0] - map.center[0], p[1] - map.center[1], p[2] - map.center[2]) > map.radius) continue;
-            const V3 rel = V3{p[0], p[1], p[2]} - vm.eye;
-            const float depth = dot(rel, vm.fwd);
-            if (depth < 0.05f) continue;
-            const float x = dot(rel, vm.right) * vm.fx / depth;
-            const float y = dot(rel, vm.up) * vm.fy / depth;
-            if (std::abs(x) >= 1 || std::abs(y) >= 1) continue;
-            const std::string& localized = text(landmark.name, size_t(locale));
-            const std::string& label = localized.empty() ? text(landmark.name, size_t(TextLanguage::English)) : localized;
-            if (label.empty()) continue;
-            const ImVec2 anchor{origin.x + (x + 1) * size.x * 0.5f, origin.y + (1 - y) * size.y * 0.5f};
-            const float half_width = ImGui::CalcTextSize(label.c_str()).x * 0.5f + pad;
-            const ImVec2 min{anchor.x - half_width, anchor.y - line - 3 * pad};
-            const ImVec2 max{anchor.x + half_width, anchor.y - pad};
-            if (min.x < origin.x || max.x > origin.x + size.x || min.y < origin.y + top ||
-                anchor.y >= origin.y + size.y - 2 * line) continue;
-            labels.push_back({label.c_str(), anchor, min, max, dot(rel, rel)});
-        }
-        std::ranges::sort(labels, {}, &Label::distance_squared);
-        for (auto& label : labels) {
-            if (std::ranges::any_of(labels, [&](const Label& other) {
-                    return other.drawn && label.min.x < other.max.x && label.max.x > other.min.x &&
-                           label.min.y < other.anchor.y && label.anchor.y > other.min.y;
-                })) continue;
-            label.drawn = true;
-            dl->AddRectFilled(label.min, label.max, IM_COL32(12, 16, 22, 210), 3 * sc);
-            dl->AddText({label.min.x + pad, label.min.y + pad}, IM_COL32_WHITE, label.text);
-            dl->AddCircleFilled(label.anchor, 2 * sc, IM_COL32_WHITE);
-        }
+        const auto& localized = text(name, size_t(locale));
+        return localized.empty() ? text(name, size_t(TextLanguage::English)) : localized;
     }
 
     std::map<std::string, size_t> map_add_failures;
@@ -4322,7 +4266,11 @@ public:
         if (scene.loaded() && map_scene) draw_ai_overlay(dl, origin, size, sc);
         if (scene.loaded() && map_scene) {
             const ViewMatrices vm = make_view(current_view());
-            draw_landmarks(dl, origin, size, bar_h + 2 * ImGui::GetTextLineHeight() + 6 * sc, sc, vm);
+            if (map.show_landmarks) {
+                const auto& location = current_location(vm.eye);
+                if (!location.empty())
+                    hud_text(dl, {origin.x + 10 * sc, origin.y + bar_h + 6 * sc}, IM_COL32_WHITE, location.c_str());
+            }
             std::string hud = std::format("{}   {} meshes   {} instances   ({:.0f}, {:.0f}, {:.0f})   GAME SHADING", map.name,
                                           scene.mesh_count(), scene.instance_count(), vm.eye.x, vm.eye.y, vm.eye.z);
             hud_text(dl, {origin.x + 10 * sc, origin.y + size.y - ImGui::GetTextLineHeight() - 8 * sc},
@@ -6099,6 +6047,8 @@ struct BenchDriver {
         if (eye && look)
             r += std::format("camera eye {:.1f},{:.1f},{:.1f} look {:.1f},{:.1f},{:.1f}\n", eye->x, eye->y, eye->z, look->x, look->y,
                              look->z);
+        if (const auto& location = app.current_location(eye.value_or(app.current_view().eye)); !location.empty())
+            r += std::format("current location: {}\n", location);
         const auto [statics, lod0, entities] = app.scene.visibility_counts();
         r += std::format("scene: {} meshes, {} instances; visible {} static ({} LOD0), {} entity\n", app.scene.mesh_count(),
                          app.scene.instance_count(), statics, lod0, entities);

@@ -31,7 +31,7 @@ enum class Lang : uint8_t { Ja, En, Ko, Count };
     X(FindNone, "見つかりません: {}", "Nothing found: {}", "찾지 못했습니다: {}") \
     X(MapKindMap, "マップ単体", "Map only", "맵 단독") \
     X(MapKindMode, "ゲームモード", "Game mode", "게임 모드") \
-    X(MapLandmarks, "ランドマーク名", "Landmark names", "랜드마크 이름") \
+    X(MapLandmarks, "現在地", "Current location", "현재 위치") \
     X(NavHome, "ホーム", "Home", "홈") \
     X(NavStatics, "背景物", "Scenery", "배경물") \
     X(NavEntities, "モデル", "Models", "모델") \

@@ -145,8 +145,14 @@ MapLayout load_map_layout(PackageManager& pm, TagHash bubble, std::span<const Ta
 struct MapLandmark {
     std::array<float, 3> position{};
     uint32_t name = 0;  // localized string hash
+    // Authored bounds in the region's local space, with inverse placement transforms.
+    std::array<float, 3> lo{}, hi{};
+    std::array<float, 9> to_local{};
+    float bounds_volume = 0;
+    std::vector<std::vector<std::array<float, 4>>> hulls;  // union of convex trigger pieces
 };
 std::vector<MapLandmark> load_map_landmarks(PackageManager& pm, std::span<const TagHash> node_tables);
+uint32_t map_landmark_at(std::span<const MapLandmark> landmarks, const std::array<float, 3>& position);
 
 std::vector<MapDecal> load_map_decals(PackageManager& pm, const MapLayout& map);
 std::vector<MapDecalVolumes> load_map_decal_volumes(PackageManager& pm, const MapLayout& map,

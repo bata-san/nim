@@ -1,4 +1,5 @@
 #include "nim/render/scene.hpp"
+#include "nim/render/material_job_index.hpp"
 #include "nim/render/visibility_lod.hpp"
 #include "nim/core/profile.hpp"
 #include "nim/core/parallel.hpp"
@@ -3125,7 +3126,6 @@ struct StaticMeshScene::MaterialScratch {
         ChannelContext channels;
         float4 origin_storage{0, 0, 0, 1};
         bool origin = false;
-        uint64_t key;
         std::string error;
     };
     struct Chunk {
@@ -3139,7 +3139,7 @@ struct StaticMeshScene::MaterialScratch {
     uint32_t epoch = 0;
     std::vector<std::atomic<uint64_t>> scope_ready;
     std::vector<Job> jobs;
-    std::unordered_map<uint64_t, size_t> pending;
+    MaterialJobIndex pending;
     std::vector<std::tuple<size_t, bool, size_t>> job_users;
     std::vector<D3D12_GPU_VIRTUAL_ADDRESS> job_addresses;
 };
@@ -3380,7 +3380,7 @@ void StaticMeshScene::update_materials(Gpu& gpu, uint32_t w, uint32_t h, const V
         auto at = [&](const TechniqueStage& material, std::vector<float4>& cb, float4 position, bool vs) {
             ChannelContext pc = model_cc;
             pc.world_position = &position;
-            evaluate_tfx(material.bytecode, material.constants, material.cbuffer_init, cb, material_env(it, pc, vs));
+            evaluate_tfx(material.bytecode, material.constants, material.cbuffer_init, cb, material_env(it, pc, vs), false);
             const auto a = gpu.dynamic(cb.size() * sizeof(float4));
             std::memcpy(a.cpu, cb.data(), cb.size() * sizeof(float4));
             return a.gpu;
@@ -3438,7 +3438,7 @@ void StaticMeshScene::update_materials(Gpu& gpu, uint32_t w, uint32_t h, const V
             static const float4 origin{0, 0, 0, 1};
             ChannelContext ec = channels_for(set);
             if ((vs ? it.vs_reads_position : it.ps_reads_position) > 0 && (dynamic_ || set.dynamic)) ec.world_position = &origin;
-            evaluate_tfx(material.bytecode, material.constants, material.cbuffer_init, cb, material_env(it, ec, vs));
+            evaluate_tfx(material.bytecode, material.constants, material.cbuffer_init, cb, material_env(it, ec, vs), false);
             const auto a = gpu.dynamic(cb.size() * sizeof(float4));
             std::memcpy(a.cpu, cb.data(), cb.size() * sizeof(float4));
             material_addresses_.emplace(key, a.gpu);
@@ -3527,9 +3527,9 @@ void StaticMeshScene::update_materials(Gpu& gpu, uint32_t w, uint32_t h, const V
         for (auto& n : chunk.notes) notes_.push_back(std::move(n));
         for (auto& [table, error] : chunk.table_errors) failed_tables.try_emplace(table, std::move(error));
         for (const auto& [index, vs, key, origin] : chunk.requests) {
-            auto [job, added] = pending.try_emplace(key, jobs.size());
-            if (added) jobs.push_back(MaterialJob{index, vs, channels_for(sets_[items_[index].buffers]), {0, 0, 0, 1}, origin, key, {}});
-            job_users.emplace_back(index, vs, job->second);
+            const auto [job, added] = pending.find_or_insert(key, jobs.size());
+            if (added) jobs.push_back(MaterialJob{index, vs, channels_for(sets_[items_[index].buffers]), {0, 0, 0, 1}, origin, {}});
+            job_users.emplace_back(index, vs, job);
         }
     }
     if (!failed_tables.empty())
@@ -3562,7 +3562,7 @@ void StaticMeshScene::update_materials(Gpu& gpu, uint32_t w, uint32_t h, const V
             auto env = with_channels(base, ec, job.vs);
             if (!job.vs) bind_atlases(env, it);
             const auto& material = job.vs ? it.vs_material : it.ps_material;
-            evaluate_tfx(material.bytecode, material.constants, material.cbuffer_init, job.vs ? it.vs_constants : it.ps_constants, env);
+            evaluate_tfx(material.bytecode, material.constants, material.cbuffer_init, job.vs ? it.vs_constants : it.ps_constants, env, false);
         } catch (const std::exception& ex) {
             job.error = ex.what();
         }
@@ -3576,7 +3576,6 @@ void StaticMeshScene::update_materials(Gpu& gpu, uint32_t w, uint32_t h, const V
         const auto& cb = jobs[j].vs ? it.vs_constants : it.ps_constants;
         const auto a = gpu.dynamic(cb.size() * sizeof(float4));
         std::memcpy(a.cpu, cb.data(), cb.size() * sizeof(float4));
-        material_addresses_.emplace(jobs[j].key, a.gpu);
         job_addresses[j] = a.gpu;
     }
     for (const auto& [index, vs, j] : job_users) {
@@ -3794,9 +3793,10 @@ void StaticMeshScene::draw_items(Gpu& gpu, ID3D12GraphicsCommandList* cl, uint8_
                 for (const auto i : cull_groups_[set.cull].visible_placements) draw(commands, state, it, 1, i);
             } else {
                 const auto& group = cull_groups_[set.cull];
-                for (size_t level = 0; level < group.count.size(); ++level)
-                    if ((it.lod_mask & (1u << level)) && group.count[level])
-                        draw(commands, state, it, group.count[level], group.first[level]);
+                for (uint32_t lods = it.lod_mask & group.visible_lods; lods; lods &= lods - 1) {
+                    const auto level = std::countr_zero(lods);
+                    draw(commands, state, it, group.count[level], group.first[level]);
+                }
             }
         }
     };
@@ -4481,10 +4481,14 @@ uint32_t StaticMeshScene::item_instances(const Item& it) const {
     const auto& set = sets_[it.buffers];
     if (set.equipment && !set.equipment->current) return 0;
     if (set.cull == UINT32_MAX) return set.instances;
-    if (it.dynamic) return cull_groups_[set.cull].visible;
+    const auto& group = cull_groups_[set.cull];
+    if (it.dynamic) return group.visible;
+    uint32_t lods = it.lod_mask & group.visible_lods;
+    if (!lods) return 0;
+    if (lods == group.visible_lods) return group.visible;
     uint32_t n = 0;
-    for (size_t l = 0; l < cull_groups_[set.cull].count.size(); ++l)
-        if ((it.lod_mask >> l) & 1) n += cull_groups_[set.cull].count[l];
+    for (; lods; lods &= lods - 1)
+        n += group.count[std::countr_zero(lods)];
     return n;
 }
 
@@ -4508,9 +4512,7 @@ bool StaticMeshScene::has_visible_light_grid() const {
         if (set.cull == UINT32_MAX) return set.instances != 0;
         const auto& group = cull_groups_[set.cull];
         if (item.dynamic) return group.visible != 0;
-        for (size_t i = 0; i < group.count.size(); ++i)
-            if (group.count[i] && (item.lod_mask & (1u << i))) return true;
-        return false;
+        return (group.visible_lods & item.lod_mask) != 0;
     });
 }
 

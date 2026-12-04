@@ -35,6 +35,22 @@ static int g_failures = 0;
     } while (0)
 
 int main() {
+    // A room takes precedence over its encompassing region, including with a rotated placement.
+    {
+        const std::array regions{
+            MapLandmark{.name = 1, .lo = {-30, -30, -20}, .hi = {30, 30, 20},
+                        .to_local = {1, 0, 0, 0, 1, 0, 0, 0, 1}, .bounds_volume = 144000},
+            MapLandmark{.position = {10, 0, 2}, .name = 2, .lo = {-4, -1, -1}, .hi = {4, 1, 1},
+                        .to_local = {0, 1, 0, -1, 0, 0, 0, 0, 1}, .bounds_volume = 32,
+                        .hulls = {{{1, 0, 0, -3.5f}}}},
+        };
+        CHECK(map_landmark_at(regions, {10, 3, 2}) == 2);
+        CHECK(map_landmark_at(regions, {10, 3.75f, 2}) == 1);
+        CHECK(map_landmark_at(regions, {13, 0, 2}) == 1);
+        CHECK(map_landmark_at(regions, {10, 3, 6}) == 1);
+        CHECK(map_landmark_at(regions, {50, 0, 0}) == 0);
+    }
+
     // Movie audio channels differ from the 13 localized-text slots.
     {
         using enum TextLanguage;
