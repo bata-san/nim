@@ -984,20 +984,16 @@ namespace {
 // Top surface heights (NaN: nothing drawn) of a size x size grid of `cell` m centred on (cx, cy),
 // row-major from the smallest y, looking straight down from `top` over `range` m (the G-buffer
 // pass: all opaque geometry, alpha tested as its materials do).
-std::vector<float> top_down_heights(Gpu& gpu, StaticMeshScene& scene, SunShadow& view, float cx, float cy, float half, uint32_t size,
+std::vector<float> top_down_heights(Gpu& gpu, StaticMeshScene& scene, WalkGridCapture& view, float cx, float cy, float half, uint32_t size,
                                     float top, float range) {
-    view.resize(gpu, size);
     // Straight down from `top`: x right = world x, y up = world y, reversed depth over `range`.
-    auto& vm = view.vm;
-    vm = {};
+    ViewMatrices vm{};
     vm.fwd = {0, 0, -1};
     vm.right = {1, 0, 0};
     vm.up = {0, 1, 0};
     vm.eye = {cx, cy, top};
     vm.ortho = half;
     vm.fx = vm.fy = 1 / half;
-    view.half = half;
-    view.range = range;
     M4 rot;
     rot.c[0] = {1, 0, 0, 0};
     rot.c[1] = {0, 1, 0, 0};
@@ -1020,18 +1016,21 @@ std::vector<float> top_down_heights(Gpu& gpu, StaticMeshScene& scene, SunShadow&
     // The G-buffer pass, not the shadow pass (3.117): a static mesh casts with its authored shadow
     // parts only (96 of Outpost's 3,726), so rock without them (the plateau by Perimeter's ship at
     // (-251, -7, 32.5)) was missing from the floor and dropship members fell through it.
-    GBuffer gb;
+    auto& gb = view.targets(size);
     // Recorded on the immediate list and flushed by the read: its descriptors and uploads are
     // handed back (one probe per firing area and dropship would exhaust the frame's regions).
     const uint32_t mark = gpu.transient_mark();
     const size_t upload_mark = gpu.dynamic_mark();
-    gb.resize(gpu, size, size);
     const bool bundles = scene.bundles_allowed();
     scene.allow_bundles(false);
-    scene.render_gbuffer(gpu, gpu.immediate(), gb, vm);
+    try {
+        scene.render_gbuffer(gpu, gpu.immediate(), gb, vm, false);
+    } catch (...) {
+        scene.allow_bundles(bundles);
+        throw;
+    }
     scene.allow_bundles(bundles);
     const auto bytes = gpu.read_texture(gb.depth.Get(), D3D12_RESOURCE_STATE_DEPTH_WRITE, 4);  // plane 0: R32 depth
-    gb.release(gpu);
     gpu.transient_rewind(mark);
     gpu.dynamic_rewind(upload_mark);
     auto depth_at = [&](size_t i) { float v; std::memcpy(&v, bytes.data() + i * 4, 4); return v; };
@@ -1064,7 +1063,7 @@ void flood_floor(std::vector<uint8_t>& free, const std::vector<float>& height, u
 
 } // namespace
 
-WalkGrid build_walk_grid(Gpu& gpu, StaticMeshScene& scene, const MapFiringArea& area, SunShadow& view, float cell,
+WalkGrid build_walk_grid(Gpu& gpu, StaticMeshScene& scene, const MapFiringArea& area, WalkGridCapture& view, float cell,
                          std::span<const std::array<float, 3>> extra) {
     WalkGrid grid;
     if (area.outline.size() < 3 || area.triangles.empty()) return grid;
@@ -1141,7 +1140,7 @@ WalkGrid build_walk_grid(Gpu& gpu, StaticMeshScene& scene, const MapFiringArea& 
     return grid;
 }
 
-WalkGrid build_ground_patch(Gpu& gpu, StaticMeshScene& scene, const std::array<float, 3>& at, bool from_above, SunShadow& view, float half,
+WalkGrid build_ground_patch(Gpu& gpu, StaticMeshScene& scene, const std::array<float, 3>& at, bool from_above, WalkGridCapture& view, float half,
                             float cell) {
     WalkGrid grid;
     const uint32_t size = std::clamp(uint32_t(std::ceil(2 * half / cell)), 16u, 1024u);
@@ -1170,7 +1169,7 @@ WalkGrid build_ground_patch(Gpu& gpu, StaticMeshScene& scene, const std::array<f
     return grid;
 }
 
-void add_ground_patches(Gpu& gpu, StaticMeshScene& scene, AiSimulation& sim, SunShadow& view) {
+void add_ground_patches(Gpu& gpu, StaticMeshScene& scene, AiSimulation& sim, WalkGridCapture& view) {
     for (const auto& need : sim.uncovered()) sim.add_ground_patch(build_ground_patch(gpu, scene, need.at, need.from_above, view));
 }
 

@@ -210,16 +210,31 @@ private:
     void update_dropships(StaticMeshScene& scene, const AiSimulation& sim, std::array<float, 3> eye, float range);
 };
 
+class WalkGridCapture {
+public:
+    explicit WalkGridCapture(Gpu& gpu) : gpu_(gpu) {}
+    WalkGridCapture(const WalkGridCapture&) = delete;
+    WalkGridCapture& operator=(const WalkGridCapture&) = delete;
+    ~WalkGridCapture() { targets_.release(gpu_); }
+    GBuffer& targets(uint32_t size) {
+        targets_.resize(gpu_, size, size);
+        return targets_;
+    }
+private:
+    Gpu& gpu_;
+    GBuffer targets_;
+};
+
 // Open floor of a firing area: the scene drawn straight down into `view` (resized as needed;
 // reused between calls) from 2 m above the floor, each cell open when the top surface there is
 // the floor itself, then eroded by 0.3 m. Actors must be hidden. Waits for the GPU.
-WalkGrid build_walk_grid(Gpu& gpu, StaticMeshScene& scene, const MapFiringArea& area, SunShadow& view, float cell = 0.25f,
+WalkGrid build_walk_grid(Gpu& gpu, StaticMeshScene& scene, const MapFiringArea& area, WalkGridCapture& view, float cell = 0.25f,
                          std::span<const std::array<float, 3>> extra = {});
 // The ground around a point no firing-area grid covers (a spawn point, a dropship's drop point;
 // AiSimulation::uncovered): heights and the floor connected to the point's own.
-WalkGrid build_ground_patch(Gpu& gpu, StaticMeshScene& scene, const std::array<float, 3>& at, bool from_above, SunShadow& view,
+WalkGrid build_ground_patch(Gpu& gpu, StaticMeshScene& scene, const std::array<float, 3>& at, bool from_above, WalkGridCapture& view,
                             float half = 8.0f, float cell = 0.25f);
-void add_ground_patches(Gpu& gpu, StaticMeshScene& scene, AiSimulation& sim, SunShadow& view);
+void add_ground_patches(Gpu& gpu, StaticMeshScene& scene, AiSimulation& sim, WalkGridCapture& view);
 // The spawn points of the squads whose objective uses `firing_area` (build_walk_grid's `extra`).
 std::vector<std::array<float, 3>> squad_spawn_points(const MapGameplay& gameplay, size_t firing_area);
 

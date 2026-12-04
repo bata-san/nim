@@ -700,6 +700,14 @@ int main() {
             CHECK(walkable && around);
         }
         CHECK(!ps.find_path({2, 2, 0}, {8, 2, 3}, 0.3f));  // no floor at that height
+        CHECK(ps.find_path({2, 2, 0}, {8, 2, 0}, 0.3f) == route);
+        auto raised = walled;
+        std::ranges::fill(raised.height, 3.0f);
+        ps.set_walk_grid(0, std::move(raised));
+        CHECK(ps.find_path({2, 2, 3}, {8, 2, 3}, 0.3f).has_value());
+        CHECK(!ps.find_path({2, 2, 0}, {8, 2, 0}, 0.3f));
+        ps.add_ground_patch(std::move(walled));
+        CHECK(ps.find_path({2, 2, 0}, {8, 2, 0}, 0.3f) == route);
     }
 
     // Material candidates are selected by the most specific matching tag groups.

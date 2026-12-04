@@ -2387,7 +2387,7 @@ public:
                     if (sq.objective)
                         for (const auto fa : ai.gameplay->objectives[*sq.objective].firing_areas) areas.insert(fa);
                 g.wait_idle();
-                SunShadow walk_view;
+                WalkGridCapture walk_view(g);
                 for (const auto fa : areas)
                     ai.sim->set_walk_grid(fa, build_walk_grid(g, scene, ai.gameplay->firing_areas[fa], walk_view, 0.25f,
                                                               squad_spawn_points(*ai.gameplay, fa)));
@@ -5936,6 +5936,7 @@ public:
 struct BenchDriver {
     uint32_t frames = 0, settle = 240, settled = 0;
     std::optional<V3> eye, look;
+    std::vector<std::pair<V3, V3>> camera_path;
     float radius = -1;
     bool ai = false, vsync = false, done = false;
     // NIM_BENCH_EVENT: an event id (hex) to play once the map is ready, or "all" to play every
@@ -5959,6 +5960,19 @@ struct BenchDriver {
         frames = uint32_t(std::max(0, std::atoi(f)));
         if (!frames) return;
         eye = vec("NIM_BENCH_EYE"), look = vec("NIM_BENCH_LOOK");
+        if (const char* path = std::getenv("NIM_BENCH_PATH"); path && *path) {
+            std::ifstream file{fs::path(to_wide(path))};
+            for (std::string line; std::getline(file, line);) {
+                if (line.empty() || line[0] == '#') continue;
+                V3 from{}, to{};
+                if (std::sscanf(line.c_str(), "%f,%f,%f,%f,%f,%f", &from.x, &from.y, &from.z, &to.x, &to.y, &to.z) != 6 ||
+                    !std::isfinite(dot(from, from) + dot(to, to)) || dot(from - to, from - to) == 0)
+                    throw std::runtime_error("invalid NIM_BENCH_PATH camera row");
+                camera_path.emplace_back(from, to);
+            }
+            if (!file.eof() || camera_path.size() != frames)
+                throw std::runtime_error("NIM_BENCH_PATH requires one camera row per measured frame");
+        }
         if (const char* r = std::getenv("NIM_BENCH_RADIUS")) radius = float(std::atof(r));
         if (const char* a = std::getenv("NIM_BENCH_AI")) ai = a[0] == '1';
         if (const char* v = std::getenv("NIM_BENCH_VSYNC")) vsync = v[0] == '1';
@@ -5977,11 +5991,20 @@ struct BenchDriver {
         if (const char* a = std::getenv("NIM_BENCH_EVENT_AUTO")) app.event_auto = a[0] == '1';
     }
     void place_camera(App& app) const {
-        if (!eye || !look) return;
-        const V3 d = *eye - *look;
+        V3 from, to;
+        if (!camera_path.empty()) {
+            const auto& pose = camera_path[std::min(g_prof.frames(), camera_path.size() - 1)];
+            from = pose.first;
+            to = pose.second;
+        } else {
+            if (!eye || !look) return;
+            from = *eye;
+            to = *look;
+        }
+        const V3 d = from - to;
         const float len = std::sqrt(d.x * d.x + d.y * d.y + d.z * d.z);
         if (len <= 0) return;
-        app.cam.target = *look;
+        app.cam.target = to;
         app.cam.distance = len;
         app.cam.yaw = std::atan2(d.y, d.x);
         app.cam.pitch = std::asin(std::clamp(d.z / len, -1.0f, 1.0f));
@@ -6047,6 +6070,7 @@ struct BenchDriver {
         if (eye && look)
             r += std::format("camera eye {:.1f},{:.1f},{:.1f} look {:.1f},{:.1f},{:.1f}\n", eye->x, eye->y, eye->z, look->x, look->y,
                              look->z);
+        if (!camera_path.empty()) r += std::format("camera path: {} positions\n", camera_path.size());
         if (const auto& location = app.current_location(eye.value_or(app.current_view().eye)); !location.empty())
             r += std::format("current location: {}\n", location);
         const auto [statics, lod0, entities] = app.scene.visibility_counts();

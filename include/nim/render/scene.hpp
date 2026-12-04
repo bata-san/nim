@@ -377,7 +377,7 @@ public:
     bool loaded() const { return !items_.empty(); }
 
     // Clears the G-buffer and draws every G-buffer group. Leaves targets in RENDER_TARGET.
-    void render_gbuffer(Gpu& gpu, ID3D12GraphicsCommandList* cl, GBuffer& gb, const ViewMatrices& vm);
+    void render_gbuffer(Gpu& gpu, ID3D12GraphicsCommandList* cl, GBuffer& gb, const ViewMatrices& vm, bool draw_decals = true);
     // Depth of the G-buffer parts from the sun (shadow.fit first); sets shadow.valid.
     // Draw bundles for large opaque lists (frame command lists only: off for one-off views
     // recorded on the immediate list, such as the AI floor probes).
@@ -553,8 +553,10 @@ private:
     // 2 = moving casters (actors, posed or carried models, curtains).
     uint8_t shadow_filter_ = 0;
     uint32_t shadow_part_ = 0, shadow_parts_ = 1;
-    size_t moving_casters_items_ = SIZE_MAX;
-    bool has_moving_casters_ = false;
+    uint64_t moving_casters_generation_ = UINT64_MAX;
+    std::vector<size_t> moving_shadow_items_, moving_shadow_uncullable_;
+    std::vector<uint32_t> moving_shadow_groups_;
+    void index_moving_casters();
     bool moving_caster(const Item& it) const;
     bool shadow_selected(size_t index) const;
     void draw_shadow_layer(Gpu& gpu, ID3D12GraphicsCommandList* cl, D3D12_CPU_DESCRIPTOR_HANDLE dsv, uint32_t size,
@@ -563,14 +565,17 @@ private:
         std::array<float, 16> view;
         uint64_t generation;
         uint32_t height;
-        bool shadow;
         bool operator==(const VisibilityKey&) const = default;
     };
-    // The main view and the shadow view each keep their culling result, so alternating between
-    // them does not rebuild either one while the camera holds still. The active one lives in the
-    // fields the draws read; the other is parked in the *_other members and swapped in when needed.
-    std::optional<VisibilityKey> visibility_key_, visibility_key_other_;
-    bool visibility_shadow_ = false;
+    // The published sun view for moving casters can differ from the pending static layer's view.
+    enum VisibilityPass : uint8_t { CameraVisibility, ShadowVisibility, MovingShadowVisibility, VisibilityPassCount };
+    struct Visibility {
+        std::optional<VisibilityKey> key;
+        std::vector<uint32_t> static_indices, static_groups;
+        std::vector<size_t> opaque, blended;
+    };
+    std::array<Visibility, VisibilityPassCount> visibility_;
+    VisibilityPass visibility_pass_ = CameraVisibility;
     std::map<uint32_t, ChannelUse> channels_;
     std::vector<Item> items_;
     struct TransparentDraw { const Item* item; uint32_t instance; float depth; V3 centre; bool sky; };
@@ -666,45 +671,25 @@ private:
         std::vector<std::array<float, 4>> spheres;
         std::vector<float4> chunk_bounds;
         float4 bounds{};
-        std::vector<uint32_t> visible_placements;
         size_t first_item = 0, end_item = 0;
         uint32_t first_set = 0, set_count = 0;
-        uint32_t stream_offset = 0;
         bool dynamic = false;
         bool patrol_start = false;
         bool authored_shadow = false;
         bool has_transparency = false;
-        std::vector<float> visible_depths;  // follows the compacted instance stream, including LOD order
         uint8_t levels = 1;  // LOD levels the mesh has (bit n = LOD n)
-        uint32_t visible = 0;
-        std::array<uint32_t, 8> first{}, count{};  // visible instances per LOD level, in that order
-        std::vector<uint32_t> visible_indices;  // this view's compacted instance stream (static groups)
-        uint8_t visible_lods = 0;
-        struct Parked {
+        struct ViewState {
             std::vector<uint32_t> visible_placements, visible_indices;
             std::vector<float> visible_depths;
             std::array<uint32_t, 8> first{}, count{};
             uint32_t visible = 0, stream_offset = 0;
             uint8_t visible_lods = 0;
-        } other;
-        void swap_view() {
-            std::swap(visible_placements, other.visible_placements);
-            std::swap(visible_indices, other.visible_indices);
-            std::swap(visible_depths, other.visible_depths);
-            std::swap(first, other.first);
-            std::swap(count, other.count);
-            std::swap(visible, other.visible);
-            std::swap(stream_offset, other.stream_offset);
-            std::swap(visible_lods, other.visible_lods);
-        }
+        };
+        std::array<ViewState, VisibilityPassCount> views;
     };
-    std::array<std::vector<uint32_t>, 8> cull_scratch_;
-    std::vector<uint32_t> visible_static_indices_, visible_static_groups_;
     std::vector<CullGroup> cull_groups_;
     bool patrol_drones_active_ = false;
-    std::vector<size_t> uncullable_opaque_, visible_opaque_, visible_blended_;
-    std::vector<uint32_t> visible_static_indices_other_, visible_static_groups_other_;
-    std::vector<size_t> visible_opaque_other_, visible_blended_other_;
+    std::vector<size_t> uncullable_opaque_;
     // DXIL reflection of each original shader (by tag and size): parsed once per scene, not per part.
     struct ShaderReflection {
         std::vector<ShaderBinding> bindings;

@@ -840,7 +840,7 @@ int run(int argc, char** argv) {
                     if (ai_ground_audit || std::hypot(a.position[0] - eye.x, a.position[1] - eye.y) < ai_range + 30)
                         if (const auto ob = ai_gameplay->squads[a.squad].objective)
                             for (const auto fa : ai_gameplay->objectives[*ob].firing_areas) wanted.insert(fa);
-                SunShadow walk_view;
+                WalkGridCapture walk_view(gpu);
                 size_t open = 0, cells = 0;
                 for (const auto fa : wanted) {
                     const auto spawns = squad_spawn_points(*ai_gameplay, fa);

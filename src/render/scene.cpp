@@ -668,12 +668,11 @@ void StaticMeshScene::release(Gpu& gpu) {
     curtains_.clear();
     curtain_eye_.reset();
     uncullable_opaque_.clear();
-    visible_opaque_.clear();
-    visible_opaque_other_.clear();
-    visible_static_indices_other_.clear();
-    visible_static_groups_other_.clear();
-    visibility_key_.reset();
-    visibility_key_other_.reset();
+    visibility_ = {};
+    moving_shadow_items_.clear();
+    moving_shadow_uncullable_.clear();
+    moving_shadow_groups_.clear();
+    moving_casters_generation_ = UINT64_MAX;
     for (auto& bundle : draw_bundles_) bundle = {};
     instance_total_ = 0;
     texture_cache_.clear();
@@ -3298,7 +3297,7 @@ void StaticMeshScene::update_materials(Gpu& gpu, uint32_t w, uint32_t h, const V
     const bool transparent = render_stage == kStageTransparent;
     const bool projected = render_stage == kStageProjectedDecal;
     const auto& candidates = projected ? projected_decal_items_ : transparent ? transparent_items_ :
-        render_stage == kStageDistortion ? distortion_items_ : render_stage == kStageDecal ? decal_items_ : visible_opaque_;
+        render_stage == kStageDistortion ? distortion_items_ : render_stage == kStageDecal ? decal_items_ : visibility_[visibility_pass_].opaque;
     if (!material_scratch_) material_scratch_ = std::make_unique<MaterialScratch>();
     // Material constants are evaluated after the walk, on the worker pool when the scene is a map
     // (no per-item extern writes): each live (object, technique, stage) once, into its first
@@ -3397,7 +3396,7 @@ void StaticMeshScene::update_materials(Gpu& gpu, uint32_t w, uint32_t h, const V
             if (set.cull == UINT32_MAX)
                 for (uint32_t i = 0; i < std::min<size_t>(set.placements.size(), set.instances); ++i) placement(i);
             else
-                for (const auto i : cull_groups_[set.cull].visible_placements) placement(i);
+                for (const auto i : cull_groups_[set.cull].views[visibility_pass_].visible_placements) placement(i);
         } else if (dynamic_) {
             const float4 position{model_cb_[3][0], model_cb_[3][1], model_cb_[3][2], 1};
             if (it.vs_reads_position) it.vs_address = at(it.vs_material, it.vs_constants, position, true);
@@ -3704,14 +3703,15 @@ void StaticMeshScene::draw_items(Gpu& gpu, ID3D12GraphicsCommandList* cl, uint8_
                 if (set.cull == UINT32_MAX)
                     for (uint32_t i = 0; i < set.placements.size(); ++i) placement(i);
                 else
-                    for (const auto i : cull_groups_[set.cull].visible_placements) placement(i);
+                    for (const auto i : cull_groups_[set.cull].views[visibility_pass_].visible_placements) placement(i);
             } else {
                 const auto& group = cull_groups_[set.cull];
-                for (size_t l = 0; l < group.count.size(); ++l) {
-                    if (!((it.lod_mask >> l) & 1)) continue;
-                    for (uint32_t i = group.first[l]; i < group.first[l] + group.count[l]; ++i) {
-                        const auto& sphere = group.spheres[group.visible_indices[i]];
-                        enqueue(it, i, group.visible_depths[i], {sphere[0], sphere[1], sphere[2]});
+                const auto& view = group.views[visibility_pass_];
+                for (uint32_t lods = it.lod_mask & view.visible_lods; lods; lods &= lods - 1) {
+                    const auto l = std::countr_zero(lods);
+                    for (uint32_t i = view.first[l]; i < view.first[l] + view.count[l]; ++i) {
+                        const auto& sphere = group.spheres[view.visible_indices[i]];
+                        enqueue(it, i, view.visible_depths[i], {sphere[0], sphere[1], sphere[2]});
                     }
                 }
             }
@@ -3745,7 +3745,7 @@ void StaticMeshScene::draw_items(Gpu& gpu, ID3D12GraphicsCommandList* cl, uint8_
                     } else {
                         const uint32_t group = it.dynamic ? it.buffers : set.cull;
                         // Packed visible indices change with culling and LOD. Use the stable placement ID.
-                        const uint32_t placement = it.dynamic ? entry.instance : cull_groups_[group].visible_indices[entry.instance];
+                        const uint32_t placement = it.dynamic ? entry.instance : cull_groups_[group].views[visibility_pass_].visible_indices[entry.instance];
                         const uint64_t key = (uint64_t(it.dynamic) << 63) | (uint64_t(group) << 32) | placement;
                         const auto [slot, first] = transparent_probe_cache_.try_emplace(key);
                         if (first) slot->second = lighting->transparent_probes_at(entry.centre);
@@ -3790,9 +3790,9 @@ void StaticMeshScene::draw_items(Gpu& gpu, ID3D12GraphicsCommandList* cl, uint8_
             if (!shadow && set.actor >= 0 && size_t(set.actor) < actor_in_view_.size() && actor_in_view_[size_t(set.actor)] != 1) continue;
             if (set.cull == UINT32_MAX) draw(commands, state, it, instances, 0);
             else if (it.dynamic) {
-                for (const auto i : cull_groups_[set.cull].visible_placements) draw(commands, state, it, 1, i);
+                for (const auto i : cull_groups_[set.cull].views[visibility_pass_].visible_placements) draw(commands, state, it, 1, i);
             } else {
-                const auto& group = cull_groups_[set.cull];
+                const auto& group = cull_groups_[set.cull].views[visibility_pass_];
                 for (uint32_t lods = it.lod_mask & group.visible_lods; lods; lods &= lods - 1) {
                     const auto level = std::countr_zero(lods);
                     draw(commands, state, it, group.count[level], group.first[level]);
@@ -3813,7 +3813,7 @@ void StaticMeshScene::draw_items(Gpu& gpu, ID3D12GraphicsCommandList* cl, uint8_
         }
         return;
     }
-    const std::span<const size_t> opaque(stage == kStageDecal ? decal_items_ : visible_opaque_);
+    const std::span<const size_t> opaque(stage == kStageDecal ? decal_items_ : visibility_[visibility_pass_].opaque);
     std::array<DrawBundle*, kDrawBundles> bundles{};
     size_t available = 0;
     if (opaque.size() >= 1800 && bundles_allowed_) {
@@ -3858,7 +3858,7 @@ void StaticMeshScene::draw_items(Gpu& gpu, ID3D12GraphicsCommandList* cl, uint8_
     // Blended G-buffer items (decals) go over opaque surfaces.
     if (!shadow) {
         if (stage == kStageDecal) record(cl, opaque, true);
-        else if (!visible_blended_.empty()) record(cl, visible_blended_, true);
+        else if (!visibility_[visibility_pass_].blended.empty()) record(cl, visibility_[visibility_pass_].blended, true);
     }
 }
 
@@ -4481,7 +4481,7 @@ uint32_t StaticMeshScene::item_instances(const Item& it) const {
     const auto& set = sets_[it.buffers];
     if (set.equipment && !set.equipment->current) return 0;
     if (set.cull == UINT32_MAX) return set.instances;
-    const auto& group = cull_groups_[set.cull];
+    const auto& group = cull_groups_[set.cull].views[visibility_pass_];
     if (it.dynamic) return group.visible;
     uint32_t lods = it.lod_mask & group.visible_lods;
     if (!lods) return 0;
@@ -4495,10 +4495,11 @@ uint32_t StaticMeshScene::item_instances(const Item& it) const {
 std::array<size_t, 3> StaticMeshScene::visibility_counts() const {
     std::array<size_t, 3> counts{};
     for (const auto& group : cull_groups_) {
-        if (group.dynamic) counts[2] += group.visible;
-        else {
-            counts[0] += group.visible;
-            counts[1] += group.count[0];
+        const auto& view = group.views[visibility_pass_];
+        if (group.dynamic) counts[2] += view.visible;
+        else if (view.visible) {
+            counts[0] += view.visible;
+            counts[1] += view.count[0];
         }
     }
     return counts;
@@ -4510,7 +4511,7 @@ bool StaticMeshScene::has_visible_light_grid() const {
         if (!item.light_grid || item.failed) return false;
         const auto& set = sets_[item.buffers];
         if (set.cull == UINT32_MAX) return set.instances != 0;
-        const auto& group = cull_groups_[set.cull];
+        const auto& group = cull_groups_[set.cull].views[visibility_pass_];
         if (item.dynamic) return group.visible != 0;
         return (group.visible_lods & item.lod_mask) != 0;
     });
@@ -4560,27 +4561,34 @@ void StaticMeshScene::rebuild_visibility(const ViewMatrices& vm, uint32_t height
             float z = 0;
             item.decal_visible = !outside(item.decal_volume->sphere, z);
         }
-    visible_opaque_.clear();
-    visible_blended_.clear();
-    visible_static_indices_.clear();
-    visible_static_groups_.clear();
+    auto& visible = visibility_[visibility_pass_];
+    visible.opaque.clear();
+    visible.blended.clear();
+    visible.static_indices.clear();
+    visible.static_groups.clear();
+    const bool moving_only = visibility_pass_ == MovingShadowVisibility;
     // Each group is tested on the worker pool into its own lists; the streams are then gathered
     // in group order, so the result does not depend on the threads.
     auto test_group = [&](size_t group_index) {
         auto& group = cull_groups_[group_index];
-        group.visible_depths.clear();
-        group.visible_placements.clear();
-        group.visible_indices.clear();
-        group.visible_lods = 0;
-        group.first = {};
-        group.count = {};
-        group.visible = 0;
+        auto& view = group.views[visibility_pass_];
+        view.visible = 0;
+        view.visible_lods = 0;
         if (group.patrol_start && patrol_drones_active_) return;
         float z = 0;
         if (outside(group.bounds, z)) return;
+        view.visible_depths.clear();
+        view.visible_placements.clear();
+        view.visible_indices.clear();
+        view.first = {};
+        view.count = {};
+        const uint32_t levels = group.levels ? group.levels : 1u;
+        const bool single_lod = std::has_single_bit(levels);
+        const bool need_depth = group.has_transparency && !shadow;
         thread_local std::array<std::vector<uint32_t>, 8> lod_scratch;
         auto& cull_scratch = lod_scratch;
-        for (auto& v : cull_scratch) v.clear();
+        if (!group.dynamic && !single_lod)
+            for (auto& v : cull_scratch) v.clear();
         const auto test_placement = [&](uint32_t index) {
             const auto& sp = group.spheres[index];
             if (group.spheres.size() != 1 && outside(sp, z)) return;
@@ -4595,9 +4603,15 @@ void StaticMeshScene::rebuild_visibility(const ViewMatrices& vm, uint32_t height
                 if (d2 > (40 + r) * (40 + r)) min_px = 1.8f;
             }
             if (!near_camera && projected * half_h < min_px) return;
-            ++group.visible;
+            ++view.visible;
             if (group.dynamic) {
-                group.visible_placements.push_back(index);
+                view.visible_placements.push_back(index);
+                return;
+            }
+            if (single_lod) {
+                view.visible_indices.push_back(index);
+                if (need_depth)
+                    view.visible_depths.push_back(dot(V3{sp[0], sp[1], sp[2]} - vm.eye, vm.fwd));
                 return;
             }
             const float px = projected * (vm.ortho > 0 ? half_h : 540.0f);
@@ -4616,82 +4630,87 @@ void StaticMeshScene::rebuild_visibility(const ViewMatrices& vm, uint32_t height
                 for (uint32_t index = first; index < end; ++index) test_placement(index);
             }
         }
-        if (!group.visible || group.dynamic) return;
+        if (!view.visible || group.dynamic) return;
+        if (single_lod) {
+            view.visible_lods = uint8_t(levels);
+            view.count[std::countr_zero(levels)] = view.visible;
+            return;
+        }
         uint32_t first = 0;
-        for (size_t l = 0; l < group.count.size(); ++l) {
-            group.first[l] = first;
-            group.count[l] = uint32_t(cull_scratch[l].size());
+        for (size_t l = 0; l < view.count.size(); ++l) {
+            view.first[l] = first;
+            view.count[l] = uint32_t(cull_scratch[l].size());
             if (cull_scratch[l].empty()) continue;
-            group.visible_lods |= uint8_t(1u << l);
-            group.visible_indices.insert(group.visible_indices.end(), cull_scratch[l].begin(), cull_scratch[l].end());
-            if (group.has_transparency)
+            view.visible_lods |= uint8_t(1u << l);
+            view.visible_indices.insert(view.visible_indices.end(), cull_scratch[l].begin(), cull_scratch[l].end());
+            if (need_depth)
                 for (uint32_t i : cull_scratch[l]) {
                     const auto& s = group.spheres[i];
-                    group.visible_depths.push_back(dot(V3{s[0], s[1], s[2]} - vm.eye, vm.fwd));
+                    view.visible_depths.push_back(dot(V3{s[0], s[1], s[2]} - vm.eye, vm.fwd));
                 }
-            first += group.count[l];
+            first += view.count[l];
         }
     };
-    WorkerPool::instance().parallel_for(cull_groups_.size(), test_group, 256);
-    for (uint32_t group_index = 0; group_index < cull_groups_.size(); ++group_index) {
+    const size_t group_count = moving_only ? moving_shadow_groups_.size() : cull_groups_.size();
+    const auto group_at = [&](size_t i) { return moving_only ? moving_shadow_groups_[i] : uint32_t(i); };
+    WorkerPool::instance().parallel_for(group_count, [&](size_t i) { test_group(group_at(i)); }, 256);
+    for (size_t i = 0; i < group_count; ++i) {
+        const uint32_t group_index = group_at(i);
         auto& group = cull_groups_[group_index];
-        if (!group.visible) continue;
-        const uint8_t lods = group.visible_lods;
+        auto& view = group.views[visibility_pass_];
+        if (!view.visible) continue;
+        const uint8_t lods = view.visible_lods;
         if (!group.dynamic) {
-            visible_static_groups_.push_back(group_index);
-            group.stream_offset = uint32_t(visible_static_indices_.size());
-            visible_static_indices_.insert(visible_static_indices_.end(), group.visible_indices.begin(), group.visible_indices.end());
+            visible.static_groups.push_back(group_index);
+            view.stream_offset = uint32_t(visible.static_indices.size());
+            visible.static_indices.insert(visible.static_indices.end(), view.visible_indices.begin(), view.visible_indices.end());
         }
         const uint8_t stage = shadow && group.authored_shadow ? kStageShadow : 0;
         // A static mesh casts with its authored shadow-stage parts only: the 96 of Outpost's 3726
         // static groups with none (hanging cables, foliage, trim) do not cast (3.70, 推定).
         if (shadow && !group.dynamic && !group.authored_shadow) continue;
         for (size_t index = group.first_item; index < group.end_item; ++index)
-            if (items_[index].stage == stage && (group.dynamic || (items_[index].lod_mask & lods))) {
-                visible_opaque_.push_back(index);
-                if (items_[index].blended) visible_blended_.push_back(index);
+            if (items_[index].stage == stage && (group.dynamic || (items_[index].lod_mask & lods)) &&
+                (!moving_only || moving_caster(items_[index]))) {
+                visible.opaque.push_back(index);
+                if (items_[index].blended) visible.blended.push_back(index);
             }
     }
-    const size_t first_uncullable = visible_opaque_.size();
-    visible_opaque_.insert(visible_opaque_.end(), uncullable_opaque_.begin(), uncullable_opaque_.end());
-    for (size_t index : uncullable_opaque_)
-        if (items_[index].blended) visible_blended_.push_back(index);
-    if (first_uncullable && !uncullable_opaque_.empty() &&
-        visible_opaque_[first_uncullable - 1] > uncullable_opaque_.front())
-        std::inplace_merge(visible_opaque_.begin(), visible_opaque_.begin() + first_uncullable, visible_opaque_.end());
+    const auto& uncullable = moving_only ? moving_shadow_uncullable_ : uncullable_opaque_;
+    const size_t first_uncullable = visible.opaque.size();
+    visible.opaque.insert(visible.opaque.end(), uncullable.begin(), uncullable.end());
+    for (size_t index : uncullable)
+        if (items_[index].blended) visible.blended.push_back(index);
+    if (first_uncullable && !uncullable.empty() &&
+        visible.opaque[first_uncullable - 1] > uncullable.front())
+        std::inplace_merge(visible.opaque.begin(), visible.opaque.begin() + first_uncullable, visible.opaque.end());
 }
 
 void StaticMeshScene::cull(Gpu& gpu, const ViewMatrices& vm, uint32_t height, bool shadow) {
     const float far_z = vm.proj.c[2][2] < 0 ? -vm.proj.c[3][2] / vm.proj.c[2][2] : INFINITY;
+    visibility_pass_ = !shadow ? CameraVisibility : shadow_filter_ == 2 ? MovingShadowVisibility : ShadowVisibility;
+    auto& visible = visibility_[visibility_pass_];
     const VisibilityKey key{{vm.eye.x, vm.eye.y, vm.eye.z, vm.fwd.x, vm.fwd.y, vm.fwd.z,
                              vm.right.x, vm.right.y, vm.right.z, vm.up.x, vm.up.y, vm.up.z,
-                             vm.fx, vm.fy, vm.ortho, far_z}, shadow_generation_, height, shadow};
-    if (visibility_shadow_ != shadow) {
-        std::swap(visibility_key_, visibility_key_other_);
-        std::swap(visible_opaque_, visible_opaque_other_);
-        std::swap(visible_blended_, visible_blended_other_);
-        std::swap(visible_static_indices_, visible_static_indices_other_);
-        std::swap(visible_static_groups_, visible_static_groups_other_);
-        for (auto& group : cull_groups_) group.swap_view();
-        visibility_shadow_ = shadow;
-    }
-    if (!visibility_key_ || *visibility_key_ != key) {
+                             vm.fx, vm.fy, vm.ortho, far_z}, shadow_generation_, height};
+    if (!visible.key || *visible.key != key) {
         rebuild_visibility(vm, height, shadow);
-        visibility_key_ = key;
+        visible.key = key;
     }
-    if (!visible_static_indices_.empty()) {
-        const size_t bytes = visible_static_indices_.size() * sizeof(uint32_t);
+    if (!visible.static_indices.empty()) {
+        const size_t bytes = visible.static_indices.size() * sizeof(uint32_t);
         const auto upload = gpu.dynamic(bytes);
-        std::memcpy(upload.cpu, visible_static_indices_.data(), bytes);
-        for (const auto group_index : visible_static_groups_) {
+        std::memcpy(upload.cpu, visible.static_indices.data(), bytes);
+        for (const auto group_index : visible.static_groups) {
             const auto& group = cull_groups_[group_index];
+            const auto& view = group.views[visibility_pass_];
             for (uint32_t i = 0; i < group.set_count; ++i)
-                sets_[group.first_set + i].vbv[2] = {upload.gpu + uint64_t(group.stream_offset) * 4, group.visible * 4, 4};
+                sets_[group.first_set + i].vbv[2] = {upload.gpu + uint64_t(view.stream_offset) * 4, view.visible * 4, 4};
         }
     }
 }
 
-void StaticMeshScene::render_gbuffer(Gpu& gpu, ID3D12GraphicsCommandList* cl, GBuffer& gb, const ViewMatrices& vm) {
+void StaticMeshScene::render_gbuffer(Gpu& gpu, ID3D12GraphicsCommandList* cl, GBuffer& gb, const ViewMatrices& vm, bool draw_decals) {
     distortion_draws_ = 0;
     ProfileScope ps_cull("frame.gbuffer.cull");
     if (!actors_.empty()) bind_actor_constants(gpu);
@@ -4711,6 +4730,7 @@ void StaticMeshScene::render_gbuffer(Gpu& gpu, ID3D12GraphicsCommandList* cl, GB
     if (items_.size() == transparent_count()) return;
     cl->OMSetRenderTargets(4, gb.rtv, FALSE, &gb.dsv);
     draw_items(gpu, cl, 0, gb.width(), gb.height(), vm);
+    if (!draw_decals && !standalone_decal_) return;  // map decals never write the depth used by navigation
     const auto visible = [&](size_t i) { return item_instances(items_[i]) != 0; };
     const bool mesh_decals = std::ranges::any_of(decal_items_, visible);
     const bool projected_decals = std::ranges::any_of(projected_decal_items_, visible);
@@ -4781,6 +4801,26 @@ void StaticMeshScene::render_shadow(Gpu& gpu, ID3D12GraphicsCommandList* cl, Sun
 bool StaticMeshScene::moving_caster(const Item& it) const {
     const auto& set = sets_[it.buffers];
     return set.actor >= 0 || set.equipment || set.curtain >= 0 || set.skin_src || set.skin_upload[0];
+}
+
+void StaticMeshScene::index_moving_casters() {
+    if (moving_casters_generation_ == static_shadow_generation_) return;
+    moving_casters_generation_ = static_shadow_generation_;
+    moving_shadow_items_.clear();
+    moving_shadow_groups_.clear();
+    moving_shadow_uncullable_.clear();
+    for (size_t i = 0; i < items_.size(); ++i) {
+        const auto& item = items_[i];
+        if (!moving_caster(item)) continue;
+        moving_shadow_items_.push_back(i);
+        const uint32_t group = sets_[item.buffers].cull;
+        if (group != UINT32_MAX) moving_shadow_groups_.push_back(group);
+    }
+    std::ranges::sort(moving_shadow_groups_);
+    const auto repeated = std::ranges::unique(moving_shadow_groups_);
+    moving_shadow_groups_.erase(repeated.begin(), repeated.end());
+    for (const size_t i : uncullable_opaque_)
+        if (moving_caster(items_[i])) moving_shadow_uncullable_.push_back(i);
 }
 
 bool StaticMeshScene::shadow_selected(size_t index) const {
@@ -4855,11 +4895,8 @@ void StaticMeshScene::render_sun_shadow(Gpu& gpu, ID3D12GraphicsCommandList* cl,
         }
         // Publish: the static layer's view, its depth, then the moving casters on top.
         shadow.vm = st.vm, shadow.half = st.half, shadow.range = st.range;
-        if (moving_casters_items_ != items_.size()) {
-            moving_casters_items_ = items_.size();
-            has_moving_casters_ = std::ranges::any_of(items_, [&](const Item& it) { return it.shadow_pso && moving_caster(it); });
-        }
-        const bool moving = has_moving_casters_;
+        index_moving_casters();
+        const bool moving = std::ranges::any_of(moving_shadow_items_, [&](size_t i) { return bool(items_[i].shadow_pso); });
         if (shadow.published != shadow.static_serial || moving) {
             D3D12_RESOURCE_BARRIER b[2]{};
             for (auto& x : b) x.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;

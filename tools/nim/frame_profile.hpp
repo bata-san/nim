@@ -8,6 +8,7 @@
 //   NIM_BENCH=FRAMES            frames measured (0 / unset = off)
 //   NIM_BENCH_EYE=x,y,z         camera position (default: the map's own framing)
 //   NIM_BENCH_LOOK=x,y,z        camera target
+//   NIM_BENCH_PATH=FILE         eye x,y,z and target x,y,z per CSV row, one per measured frame
 //   NIM_BENCH_RADIUS=M          map radius in metres (0 = whole map, the GUI default)
 //   NIM_BENCH_AI=1              start the AI simulation (estimated, 3.69) before measuring
 //   NIM_BENCH_SETTLE=FRAMES     frames run before measuring (default 240)
@@ -157,11 +158,24 @@ public:
             for (double x : g) s += x;
             gpu_total.push_back(s);
         }
-        const size_t within = size_t(std::ranges::count_if(interval_, [](double x) { return x < 1000.0 / 60.0; }));
+        size_t within = 0, run_over = 0, longest_over = 0;
+        for (const double ms : interval_) {
+            if (ms <= 1000.0 / 60.0) {
+                ++within;
+                run_over = 0;
+            } else {
+                longest_over = std::max(longest_over, ++run_over);
+            }
+        }
         out += std::format("frames {}: interval mean {:.2f} ms ({:.1f} fps), p50 {:.2f}, p95 {:.2f}, p99 {:.2f}, worst {:.2f}; "
                            "{} / {} under 16.67 ms\n",
                            cpu_.size(), mean(interval_), interval_.empty() ? 0.0 : 1000.0 / mean(interval_), pct(interval_, 0.5),
                            pct(interval_, 0.95), pct(interval_, 0.99), pct(interval_, 1.0), within, interval_.size());
+        if (!interval_.empty()) {
+            const auto worst = std::ranges::max_element(interval_);
+            out += std::format("slowest frame {}; longest run over 16.67 ms: {} frames\n",
+                               (worst - interval_.begin()) + 2, longest_over);
+        }
         out += std::format("CPU work (without wait / present): mean {:.2f} ms, p95 {:.2f}, worst {:.2f}\n", mean(cpu_work),
                            pct(cpu_work, 0.95), pct(cpu_work, 1.0));
         out += std::format("GPU (timestamps): mean {:.2f} ms, p95 {:.2f}, worst {:.2f}\n", mean(gpu_total), pct(gpu_total, 0.95),

@@ -66,27 +66,40 @@ void WalkGrid::set_free(const std::vector<uint8_t>& free) {
         }
 }
 
+std::optional<size_t> WalkGrid::cell_index(float x, float y) const {
+    const float fx = (x - x0) / cell, fy = (y - y0) / cell;
+    if (!(fx >= 0 && fy >= 0 && fx < float(w) && fy < float(h))) return std::nullopt;
+    return size_t(fy) * w + size_t(fx);
+}
+
+bool WalkGrid::has_clearance(size_t i, float radius) const {
+    return room.size() == open.size() ? room[i] > 0 && room[i] >= radius : open[i] != 0;
+}
+
 bool WalkGrid::walkable(float x, float y, float radius) const {
     if (!w) return true;
-    const float fx = (x - x0) / cell, fy = (y - y0) / cell;
-    if (fx < 0 || fy < 0 || fx >= float(w) || fy >= float(h)) return false;
-    const size_t i = size_t(fy) * w + size_t(fx);
-    return room.size() == open.size() ? room[i] > 0 && room[i] >= radius : open[i] != 0;
+    const auto i = cell_index(x, y);
+    return i && has_clearance(*i, radius);
 }
 
 std::optional<float> WalkGrid::surface(float x, float y) const {
     if (!w || height.size() != size_t(w) * h) return std::nullopt;
-    const float fx = (x - x0) / cell, fy = (y - y0) / cell;
-    if (fx < 0 || fy < 0 || fx >= float(w) || fy >= float(h)) return std::nullopt;
-    const float v = height[size_t(fy) * w + size_t(fx)];
-    if (std::isnan(v)) return std::nullopt;
-    return v;
+    const auto i = cell_index(x, y);
+    if (!i || std::isnan(height[*i])) return std::nullopt;
+    return height[*i];
+}
+
+std::optional<float> WalkGrid::walkable_surface(float x, float y, float radius) const {
+    if (!w || height.size() != size_t(w) * h) return std::nullopt;
+    const auto i = cell_index(x, y);
+    if (!i || std::isnan(height[*i]) || !has_clearance(*i, radius)) return std::nullopt;
+    return height[*i];
 }
 
 // The grids and patches whose bounds hold (x, y), from 16 m buckets rebuilt after a change.
 template <class F> void AiSimulation::each_grid(float x, float y, F&& f) const {
     constexpr float kBucket = 16;
-    auto key = [](int64_t bx, int64_t by) { return (bx << 32) ^ int64_t(uint32_t(int32_t(by))); };
+    auto key = [](int64_t bx, int64_t by) { return int64_t((uint64_t(bx) << 32) | uint32_t(by)); };
     if (grid_index_dirty_) {
         grid_index_.clear();
         for (uint8_t list = 0; list < 2; ++list) {
@@ -118,8 +131,8 @@ std::optional<float> AiSimulation::ground(float x, float y, float z) const {
 bool AiSimulation::open_at(float x, float y, float z, float radius) const {
     bool open = false;
     each_grid(x, y, [&](const WalkGrid& g) {
-        if (!open && g.walkable(x, y, radius))
-            if (const auto s = g.surface(x, y); s && std::abs(*s - z) < 0.6f) open = true;
+        if (!open)
+            if (const auto s = g.walkable_surface(x, y, radius); s && std::abs(*s - z) < 0.6f) open = true;
     });
     return open;
 }
@@ -139,8 +152,7 @@ std::optional<float> AiSimulation::follow(const std::array<float, 3>& a, const s
         const float r = d * t < relaxed ? 0.01f : radius;
         std::optional<float> best;
         each_grid(x, y, [&](const WalkGrid& g) {
-            if (!g.walkable(x, y, r)) return;
-            const auto s = g.surface(x, y);
+            const auto s = g.walkable_surface(x, y, r);
             if (s && std::abs(*s - z) <= 0.45f && (!best || std::abs(*s - z) < std::abs(*best - z))) best = s;
         });
         if (!best) return std::nullopt;
@@ -193,16 +205,19 @@ std::optional<std::vector<std::array<float, 3>>> AiSimulation::route(const std::
     constexpr float kStep = 0.5f;
     struct Node { float x, y, z, g; int32_t parent; };
     std::vector<Node> nodes{{a[0], a[1], a[2], 0, -1}};
-    std::unordered_map<int64_t, std::vector<uint32_t>> at;
-    auto key = [](int64_t ix, int64_t iy) { return (ix << 32) ^ int64_t(uint32_t(int32_t(iy))); };
+    std::unordered_map<uint64_t, std::vector<uint32_t>> at;
+    auto key = [](int64_t ix, int64_t iy) { return (uint64_t(ix) << 32) | uint32_t(iy); };
     using Entry = std::pair<float, uint32_t>;  // f, node
-    // The floors at each 0.25 m lattice point (surface, room), gathered once per search: edge
-    // samples fall on that lattice (straight edges at 0.25 / 0.5 m, diagonals at the half / end).
-    struct Floor { float z, room; };
-    std::unordered_map<int64_t, std::vector<Floor>> floors;
+    // Cache samples across searches until the grids change. Evict one entry at a time to avoid
+    // a large cache clear during a frame after the camera has crossed many different rooms.
     auto stand = [&](int64_t qx, int64_t qy, float z, float r) -> std::optional<float> {
-        auto [it, fresh] = floors.try_emplace(key(qx, qy));
+        auto [it, fresh] = lattice_floors_.try_emplace(key(qx, qy));
         if (fresh) {
+            if (lattice_floors_.size() > 65536) {
+                auto old = lattice_floors_.begin();
+                if (old == it) ++old;
+                lattice_floors_.erase(old);
+            }
             const float x = float(qx) * 0.25f, y = float(qy) * 0.25f;
             each_grid(x, y, [&](const WalkGrid& g) {
                 const float fx = (x - g.x0) / g.cell, fy = (y - g.y0) / g.cell;
@@ -322,6 +337,7 @@ std::vector<AiSimulation::GroundNeed> AiSimulation::uncovered() const {
 void AiSimulation::add_ground_patch(WalkGrid patch) {
     if (patch.w) patches_.push_back(std::move(patch));
     grid_index_dirty_ = true;
+    lattice_floors_.clear();
     unload_cache_.clear();
     landing_cache_.clear();
 }
@@ -676,6 +692,7 @@ AiSimulation::AiSimulation(const MapGameplay& g, AiParams params, uint64_t seed,
     held_.assign(g.squads.size(), 0);
     event_squad_.assign(g.squads.size(), 0);
     ground_squad_members_.resize(g.squads.size());
+    squad_homes_.resize(g.squads.size());
     spawn_retry_at_.assign(g.squads.size(), 0.0f);
     for (size_t s = 0; s < g.squads.size(); ++s)
         if (const auto o = g.squads[s].objective)
@@ -812,6 +829,7 @@ AiSimulation::AiSimulation(const MapGameplay& g, AiParams params, uint64_t seed,
             a.strafe_timer = std::uniform_real_distribution<float>(2.0f, 4.5f)(rng_);
             a.wait = std::uniform_real_distribution<float>(0, params_.wait_max)(rng_);
             if (!ship) ground_squad_members_[s].push_back(agents_.size());
+            if (!std::ranges::contains(squad_homes_[s], a.home)) squad_homes_[s].push_back(a.home);
             agents_.push_back(a);
         }
     }
@@ -833,6 +851,7 @@ void AiSimulation::set_walk_grid(size_t firing_area, WalkGrid grid) {
     if (grids_.size() < areas_.size()) grids_.resize(areas_.size());
     grids_.at(firing_area) = std::move(grid);
     grid_index_dirty_ = true;
+    lattice_floors_.clear();
     unload_cache_.clear();
     landing_cache_.clear();
 }
@@ -984,7 +1003,7 @@ void AiSimulation::perceive(const std::array<float, 3>& eye, float yaw, float ra
 void AiSimulation::separate() {
     constexpr float kCell = 1.8f;  // >= the largest radius sum
     std::unordered_map<int64_t, std::vector<size_t>> cells;
-    auto key = [](int64_t x, int64_t y) { return (x << 32) ^ int64_t(uint32_t(int32_t(y))); };
+    auto key = [](int64_t x, int64_t y) { return int64_t((uint64_t(x) << 32) | uint32_t(y)); };
     for (size_t i = 0; i < agents_.size(); ++i)
         if (agents_[i].active && agents_[i].exit < 0)
             cells[key(int64_t(std::floor(agents_[i].position[0] / kCell)), int64_t(std::floor(agents_[i].position[1] / kCell)))].push_back(i);
@@ -1337,12 +1356,10 @@ void AiSimulation::step_spawns(const std::array<float, 3>& player) {
     auto far = [&](const std::array<float, 3>& p) {
         return std::hypot(p[0] - player[0], p[1] - player[1], p[2] - player[2]) > params_.despawn_range;
     };
-    std::vector<float> nearest(g_.squads.size(), 1e30f);
-    std::vector<uint8_t> members_far(g_.squads.size(), 1);
-    for (const auto& a : agents_) {
-        nearest[a.squad] = std::min(nearest[a.squad], std::hypot(a.home[0] - player[0], a.home[1] - player[1], a.home[2] - player[2]));
-        if (a.active && !far(a.position)) members_far[a.squad] = 0;
-    }
+    squad_members_far_.assign(g_.squads.size(), 1);
+    for (const auto& a : agents_)
+        if (a.active && squad_spawned_[a.squad] && squad_members_far_[a.squad] && !far(a.position))
+            squad_members_far_[a.squad] = 0;
     // Room to spawn (3.112, 推定): squads of several groups share one staging spot (Outpost
     // (88.9, -60.1): five groups); a squad waits while its spawn nodes already have
     // spawn_crowd active agents within 4 m, and spawns once they have walked off (in waves).
@@ -1360,7 +1377,11 @@ void AiSimulation::step_spawns(const std::array<float, 3>& player) {
     };
     for (size_t s = 0; s < g_.squads.size(); ++s) {
         const auto& members = ground_squad_members_[s];
-        if (!held_[s] && nearest[s] < params_.spawn_range && time_ >= spawn_retry_at_[s] &&
+        if (!squad_spawned_[s] && (held_[s] || members.empty() || time_ < spawn_retry_at_[s])) continue;
+        float nearest = 1e30f;
+        for (const auto& home : squad_homes_[s])
+            nearest = std::min(nearest, std::hypot(home[0] - player[0], home[1] - player[1], home[2] - player[2]));
+        if (!held_[s] && nearest < params_.spawn_range && time_ >= spawn_retry_at_[s] &&
             std::ranges::any_of(members, [&](size_t i) { return !agents_[i].active; })) {
             spawn_retry_at_[s] = time_ + 0.25f;
             if (crowded(s)) continue;
@@ -1370,7 +1391,7 @@ void AiSimulation::step_spawns(const std::array<float, 3>& player) {
                     squad_spawned_[s] = 1;
                 }
             }
-        } else if (squad_spawned_[s] && nearest[s] > params_.despawn_range && members_far[s]) {
+        } else if (squad_spawned_[s] && nearest > params_.despawn_range && squad_members_far_[s]) {
             squad_spawned_[s] = 0;
             spawn_retry_at_[s] = 0.0f;
             held_[s] = event_squad_[s];  // an event's squad waits for its event again (3.135)

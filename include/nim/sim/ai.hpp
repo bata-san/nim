@@ -88,8 +88,12 @@ struct WalkGrid {
     void set_free(const std::vector<uint8_t>& free);
     bool walkable(float x, float y, float radius = 0.3f) const;
     std::optional<float> surface(float x, float y) const;
+    std::optional<float> walkable_surface(float x, float y, float radius) const;
     bool clear(const std::array<float, 3>& a, const std::array<float, 3>& b, float radius = 0.3f) const;  // the straight segment
     size_t open_count() const;
+private:
+    std::optional<size_t> cell_index(float x, float y) const;
+    bool has_clearance(size_t i, float radius) const;
 };
 
 // ---- simulation ------------------------------------------------------------------------------------
@@ -301,6 +305,9 @@ private:
     std::vector<Area> areas_;                     // MapGameplay::firing_areas
     std::vector<WalkGrid> grids_;                 // per firing area, empty = no grid
     std::vector<WalkGrid> patches_;               // ground around uncovered spawn / drop points
+    struct FloorSample { float z, room; };
+    // Path searches share the same authored grids and quarter-metre lattice.
+    mutable std::unordered_map<uint64_t, std::vector<FloorSample>> lattice_floors_;
     std::vector<float> radius_;                   // per MapGameplay::characters
     std::vector<std::vector<size_t>> squad_areas_;  // per squad: firing areas of its objective
     std::vector<AiAgent> agents_;
@@ -310,6 +317,8 @@ private:
     void step_spawns(const std::array<float, 3>& player);
     bool spawn(AiAgent& a);
     std::vector<std::vector<size_t>> ground_squad_members_;
+    std::vector<std::vector<std::array<float, 3>>> squad_homes_;
+    std::vector<uint8_t> squad_members_far_;
     std::vector<float> spawn_retry_at_;
     std::vector<uint8_t> squad_spawned_;          // per squad without a dropship
     std::vector<uint8_t> held_, event_squad_;     // per squad: waiting for its event / belongs to one (3.135)
