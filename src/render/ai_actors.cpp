@@ -1344,7 +1344,7 @@ AiOverlay build_ai_overlay(const AiSimulation& sim, const MapGameplay& g, const 
                 if (opt.awareness && (a.awareness > 0 || opt.debug)) meter(o, *s, a.awareness, a.alert, a.sees_player, scale);
                 if (opt.debug)
                     o.texts.push_back({{(*s)[0] - 40, (*s)[1] + 4}, rgba(230, 230, 230, 220),
-                                       std::format("{} {:.0f}m {}", g.characters[a.character].name_estimate, d, ai_alert_name(a.alert)), 0.85f});
+                                       std::format("{} {:.0f}m {} / {}", g.characters[a.character].name_estimate, d, ai_alert_name(a.alert), ai_action_name(a.action)), 0.85f});
             }
         }
     }

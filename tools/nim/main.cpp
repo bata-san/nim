@@ -5938,7 +5938,8 @@ struct BenchDriver {
     std::optional<V3> eye, look;
     std::vector<std::pair<V3, V3>> camera_path;
     float radius = -1;
-    bool ai = false, vsync = false, done = false;
+    bool ai = false, ai_visible = false, vsync = false, done = false;
+    std::array<size_t, size_t(AiAction::Count)> ai_actions{};
     // NIM_BENCH_EVENT: an event id (hex) to play once the map is ready, or "all" to play every
     // palette event in turn (NIM_BENCH_EVENT_FRAMES each) in the loaded map (3.133).
     std::string event;
@@ -5975,6 +5976,7 @@ struct BenchDriver {
         }
         if (const char* r = std::getenv("NIM_BENCH_RADIUS")) radius = float(std::atof(r));
         if (const char* a = std::getenv("NIM_BENCH_AI")) ai = a[0] == '1';
+        if (const char* a = std::getenv("NIM_BENCH_AI_VISIBLE")) ai_visible = a[0] == '1';
         if (const char* v = std::getenv("NIM_BENCH_VSYNC")) vsync = v[0] == '1';
         if (const char* st = std::getenv("NIM_BENCH_SETTLE")) settle = uint32_t(std::max(0, std::atoi(st)));
         if (const char* e = std::getenv("NIM_BENCH_EVENT")) event = e;
@@ -5988,6 +5990,7 @@ struct BenchDriver {
     void configure(App& app) {
         if (radius >= 0) app.map.radius = radius <= 0 ? App::MapView::kUnlimited : radius;
         app.ai.enabled = ai;
+        app.ai.visible = ai_visible;
         if (const char* a = std::getenv("NIM_BENCH_EVENT_AUTO")) app.event_auto = a[0] == '1';
     }
     void place_camera(App& app) const {
@@ -6030,6 +6033,9 @@ struct BenchDriver {
             g_prof.collecting = true;
             return false;
         }
+        if (ai_visible && app.ai.sim)
+            for (const auto& agent : app.ai.sim->agents())
+                if (agent.active && agent.exit < 0) ++ai_actions[size_t(agent.action)];
         if (g_prof.frames() >= frames) return finish(app, {});
         return false;
     }
@@ -6089,6 +6095,17 @@ struct BenchDriver {
             }
             r += std::format("ai: enabled {}, {} of {} agents active, {} riding, {} of {} dropships flying or landed\n", app.ai.enabled,
                              active, app.ai.sim->agents().size(), riding, flying, app.ai.sim->dropships().size());
+            if (ai_visible) {
+                r += "ai actions (agent-frames):";
+                for (size_t i = 0; i < ai_actions.size(); ++i)
+                    if (ai_actions[i]) r += std::format(" {}={}", ai_action_name(AiAction(i)), ai_actions[i]);
+                r += '\n';
+                for (const auto& agent : app.ai.sim->agents())
+                    if (agent.active && agent.is_compiler)
+                        r += std::format("compiler: {} at {:.1f},{:.1f},{:.1f}, awareness {:.2f}, charge {:.2f}\n",
+                                         ai_action_name(agent.action), agent.position[0], agent.position[1], agent.position[2],
+                                         agent.awareness, agent.compiler_charge);
+            }
         }
         for (const auto& [name, count] : app.map_add_failures) r += std::format("map failure x{}: {}\n", count, name);
         for (const auto& line : app.log) r += std::format("log{} {}\n", line.error ? " ERROR" : ":", line.text);

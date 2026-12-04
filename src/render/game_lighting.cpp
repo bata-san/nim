@@ -1190,18 +1190,24 @@ float2 ps_main(float4 pos : SV_Position) : SV_Target {
 }
 )";
 
-// Transparent +0x68 (3.132): the shield-type shaders multiply it by their tint, the light grid and
-// the exposure, as an albedo. The lit image exposed and clamped to [0, 1] is the estimate.
-constexpr const char* kBackdropLdrHlsl = R"(
-cbuffer P : register(b0) { float exposure; float3 pad; };
+// Refraction (e.g. 80ACD7F3) and shield tint (80A4BA9E) both multiply their
+// screen sample by Frame exposure in the material shader. Convert the opaque HDR backdrop
+// back to scene-linear once, and bound the shield's albedo input with one scale for RGB.
+constexpr const char* kTransparentBackdropHlsl = R"(
+cbuffer P : register(b0) { float inverseExposure; };
 Texture2D<float4> src : register(t0);
-float4 vs_main(uint id : SV_VertexID) : SV_Position {
-    float2 uv = float2((id << 1) & 2, id & 2);
-    return float4(uv * float2(2, -2) + float2(-1, 1), 0, 1);
-}
-float4 ps_main(float4 pos : SV_Position) : SV_Target {
-    float3 c = src.Load(int3(pos.xy, 0)).rgb * exposure;
-    return float4(saturate(c), 1);
+struct Backdrops {
+    float4 refraction : SV_Target0;
+    float4 tint : SV_Target1;
+};
+Backdrops ps_main(float4 pos : SV_Position) {
+    float4 sampleColor = src.Load(int3(pos.xy, 0));
+    float3 c = min(max(sampleColor.rgb * inverseExposure, 0), 65504);
+    float peak = max(c.r, max(c.g, c.b));
+    Backdrops result;
+    result.refraction = float4(c, sampleColor.a);
+    result.tint = float4(c / max(peak, 1), 1);
+    return result;
 }
 )";
 
@@ -1527,10 +1533,11 @@ void GameLighting::init(PackageManager& pm, Gpu& gpu) {
         pd.PS = {lps->GetBufferPointer(), lps->GetBufferSize()};
         pd.RTVFormats[0] = DXGI_FORMAT_R32G32_FLOAT;
         check_hr(dev->CreateGraphicsPipelineState(&pd, IID_PPV_ARGS(&linear_depth_pso_)), "linear depth PSO");
-        auto bps = compile_viewer_env("ps_main", "ps_5_0", kBackdropLdrHlsl);
+        auto bps = compile_viewer_env("ps_main", "ps_5_0", kTransparentBackdropHlsl);
         pd.PS = {bps->GetBufferPointer(), bps->GetBufferSize()};
-        pd.RTVFormats[0] = DXGI_FORMAT_R16G16B16A16_FLOAT;
-        check_hr(dev->CreateGraphicsPipelineState(&pd, IID_PPV_ARGS(&backdrop_ldr_pso_)), "backdrop exposure PSO");
+        pd.NumRenderTargets = 2;
+        pd.RTVFormats[0] = pd.RTVFormats[1] = DXGI_FORMAT_R16G16B16A16_FLOAT;
+        check_hr(dev->CreateGraphicsPipelineState(&pd, IID_PPV_ARGS(&backdrop_pso_)), "transparent backdrop PSO");
 
         range.NumDescriptors = 1;
         ss.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
@@ -1543,7 +1550,7 @@ void GameLighting::init(PackageManager& pm, Gpu& gpu) {
         pd.RTVFormats[0] = pd.RTVFormats[1] = DXGI_FORMAT_R16G16B16A16_FLOAT;
         check_hr(dev->CreateGraphicsPipelineState(&pd, IID_PPV_ARGS(&shaft_density_pso_)), "shaft fog density PSO");
     }
-    D3D12_DESCRIPTOR_HEAP_DESC hd{D3D12_DESCRIPTOR_HEAP_TYPE_RTV, kBackdropLdrRtv + 1};
+    D3D12_DESCRIPTOR_HEAP_DESC hd{D3D12_DESCRIPTOR_HEAP_TYPE_RTV, kBackdropTintRtv + 1};
     check_hr(gpu.device()->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&rtv_heap_)), "game HDR RTV heap");
     load_post(pm, gpu, scopes);
     load_sky_ambient(pm, gpu, scopes);
@@ -1580,12 +1587,14 @@ void GameLighting::resize(Gpu& gpu, uint32_t w, uint32_t h, uint32_t out_w, uint
                          D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, &cv);
     gpu.device()->CreateRenderTargetView(hdr_.Get(), nullptr, rtv_heap_->GetCPUDescriptorHandleForHeapStart());
     clear_owned(ext::Transparent, 0x60, backdrop_.Get());
-    backdrop_ = gpu.texture2d(w, h, cv.Format, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, nullptr);
-    clear_owned(ext::Transparent, 0x68, backdrop_ldr_.Get());
-    backdrop_ldr_ = gpu.texture2d(w, h, cv.Format, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, &cv);
-    gpu.device()->CreateRenderTargetView(backdrop_ldr_.Get(), nullptr,
-        {rtv_heap_->GetCPUDescriptorHandleForHeapStart().ptr +
-         kBackdropLdrRtv * gpu.device()->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV)});
+    clear_owned(ext::Transparent, 0x68, backdrop_tint_.Get());
+    const auto backdrop_flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+    backdrop_ = gpu.texture2d(w, h, cv.Format, backdrop_flags, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, &cv);
+    backdrop_tint_ = gpu.texture2d(w, h, cv.Format, backdrop_flags, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, &cv);
+    const auto rtv_base = rtv_heap_->GetCPUDescriptorHandleForHeapStart();
+    const auto backdrop_rtv_inc = gpu.device()->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
+    gpu.device()->CreateRenderTargetView(backdrop_.Get(), nullptr, {rtv_base.ptr + kBackdropRtv * backdrop_rtv_inc});
+    gpu.device()->CreateRenderTargetView(backdrop_tint_.Get(), nullptr, {rtv_base.ptr + kBackdropTintRtv * backdrop_rtv_inc});
     // Also a UAV: ssr_apply_reflection blends the reflections into it.
     env_ = gpu.texture2d(w, h, cv.Format, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
                          D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, &cv);
@@ -2297,51 +2306,42 @@ void GameLighting::render(Gpu& gpu, ID3D12GraphicsCommandList* cl, GBuffer& gb, 
         // compare cb2[0].y * t10.x + cb2[0].x directly with distance in metres.
         ext_.set(ext::Deferred, 0x00, float4{0, 1, 0, 0});
         ext_.set_texture(ext::Deferred, 0x98, linear_depth_.Get(), DXGI_FORMAT_R32G32_FLOAT);
-        // Transparent +0x68: a screen image the shield's mesh particles blur behind themselves
-        // (3x3 taps at the pixel, tinted, scaled by exposure). Its engine producer is not
-        // identified. The previous frame's lit image already holds the shield, so adding it back
-        // each frame fed back into a white blowout (3.132): use this frame's backdrop below.
-        ext_.set_texture(ext::Transparent, 0x68, nullptr);
-        // Transparent +0x60: refractive surfaces (the Dire Marsh anomaly 80ACD7F3, glass) sample it at
-        // the pixel plus a distortion offset and tint it. Without it they drew black. Its engine
-        // producer is not identified; the lit image just before the transparent pass is the
-        // backdrop those shaders refract.
-        if (backdrop_) {
+        // Sample this frame's opaque HDR before any glass or shields can write to it.
+        {
             ProfileScope ps_("frame.light.backdrop");
-            Gpu::barrier(cl, hdr_.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE);
-            Gpu::barrier(cl, backdrop_.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
-            cl->CopyResource(backdrop_.Get(), hdr_.Get());
-            Gpu::barrier(cl, backdrop_.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
-            Gpu::barrier(cl, hdr_.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
+            const UINT inc = gpu.device()->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
+            const auto base = rtv_heap_->GetCPUDescriptorHandleForHeapStart();
+            const D3D12_CPU_DESCRIPTOR_HANDLE rtvs[]{{base.ptr + kBackdropRtv * inc}, {base.ptr + kBackdropTintRtv * inc}};
+            const uint32_t srv = gpu.transient_descriptors(2);  // shared root signature has two SRVs
+            for (uint32_t i = 0; i < 2; ++i)
+                gpu.device()->CreateShaderResourceView(hdr_.Get(), nullptr, gpu.srv().cpu(srv + i));
+            const float4 k{1.0f / std::max(exposure_, 1e-6f), 0, 0, 0};
+            const auto cb = gpu.dynamic(sizeof(k));
+            std::memcpy(cb.cpu, &k, sizeof(k));
+            constexpr auto pixel = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, target = D3D12_RESOURCE_STATE_RENDER_TARGET;
+            Gpu::barrier(cl, hdr_.Get(), target, pixel);
+            Gpu::barrier(cl, backdrop_.Get(), pixel, target);
+            Gpu::barrier(cl, backdrop_tint_.Get(), pixel, target);
+            cl->RSSetViewports(1, &vp);
+            cl->RSSetScissorRects(1, &sc);
+            cl->OMSetRenderTargets(2, rtvs, FALSE, nullptr);
+            cl->SetGraphicsRootSignature(env_rs_.Get());
+            cl->SetPipelineState(backdrop_pso_.Get());
+            ID3D12DescriptorHeap* heaps[] = {gpu.srv().heap()};
+            cl->SetDescriptorHeaps(1, heaps);
+            cl->SetGraphicsRootConstantBufferView(0, cb.gpu);
+            cl->SetGraphicsRootDescriptorTable(1, gpu.srv().gpu(srv));
+            cl->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            cl->DrawInstanced(3, 1, 0, 0);
+            Gpu::barrier(cl, backdrop_.Get(), target, pixel);
+            Gpu::barrier(cl, backdrop_tint_.Get(), target, pixel);
+            Gpu::barrier(cl, hdr_.Get(), pixel, target);
+            cl->OMSetRenderTargets(1, &hdr, FALSE, nullptr);
+            cl->SetGraphicsRootSignature(nullptr);
             ext_.estimate_texture(ext::Transparent, 0x60, backdrop_.Get(),
-                                  "transparent +0x60 (refraction backdrop) = the lit image just before transparents");
-            // The shield-type +0x68 screen image: this backdrop exposed and clamped (no self feedback).
-            if (backdrop_ldr_ && backdrop_ldr_pso_) {
-                const UINT inc = gpu.device()->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
-                const D3D12_CPU_DESCRIPTOR_HANDLE rtv{rtv_heap_->GetCPUDescriptorHandleForHeapStart().ptr + kBackdropLdrRtv * inc};
-                const uint32_t srv = gpu.transient_descriptors(2);
-                for (uint32_t i = 0; i < 2; ++i)
-                    gpu.device()->CreateShaderResourceView(backdrop_.Get(), nullptr, gpu.srv().cpu(srv + i));
-                const float4 k{1, 0, 0, 0};  // the HDR target is already exposed (cb13[1].x)
-                const auto cb = gpu.dynamic(sizeof(k));
-                std::memcpy(cb.cpu, &k, sizeof(k));
-                Gpu::barrier(cl, backdrop_ldr_.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
-                cl->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
-                cl->SetGraphicsRootSignature(env_rs_.Get());
-                cl->SetPipelineState(backdrop_ldr_pso_.Get());
-                ID3D12DescriptorHeap* heaps[] = {gpu.srv().heap()};
-                cl->SetDescriptorHeaps(1, heaps);
-                cl->SetGraphicsRootConstantBufferView(0, cb.gpu);
-                cl->SetGraphicsRootDescriptorTable(1, gpu.srv().gpu(srv));
-                cl->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-                cl->DrawInstanced(3, 1, 0, 0);
-                Gpu::barrier(cl, backdrop_ldr_.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
-                cl->OMSetRenderTargets(1, &hdr, FALSE, nullptr);
-                cl->SetGraphicsRootSignature(nullptr);
-                ext_.estimate_texture(ext::Transparent, 0x68, backdrop_ldr_.Get(),
-                                      "transparent +0x68 (screen image the shield-type shaders tint and light) = "
-                                      "the lit (already exposed) image before transparents, clamped to [0, 1]");
-            }
+                                  "refraction input: scene-linear opaque background; native shader reapplies exposure");
+            ext_.estimate_texture(ext::Transparent, 0x68, backdrop_tint_.Get(),
+                                  "mesh-particle tint input: scene-linear opaque background, peak RGB limited without per-channel clipping");
         }
         { ProfileScope ps_("frame.light.transparents"); transparents(cl, hdr); }
         ext_.set(ext::Deferred, 0x00, depth_decode);

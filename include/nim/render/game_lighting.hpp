@@ -508,10 +508,11 @@ private:
     ExternStore hdao_ext_;
     ExternStore atmo_lut_;  // the atmosphere density pass's inputs
     static constexpr UINT kMaterialAoRtv = 13;
-    static constexpr UINT kBackdropLdrRtv = 14;
+    static constexpr UINT kBackdropRtv = 14;
+    static constexpr UINT kBackdropTintRtv = 15;
     ComPtr<ID3D12Resource> ao_, material_ao_, linear_depth_;
-    ComPtr<ID3D12PipelineState> linear_depth_pso_, backdrop_ldr_pso_;
-    ComPtr<ID3D12Resource> backdrop_ldr_;  // transparent +0x68: the backdrop exposed and clamped (3.132)
+    ComPtr<ID3D12PipelineState> linear_depth_pso_, backdrop_pso_;
+    ComPtr<ID3D12Resource> backdrop_tint_;  // transparent +0x68: bounded, scene-linear input for tinted mesh particles
     void render_ssao(Gpu& gpu, ID3D12GraphicsCommandList* cl, GBuffer& gb, const ViewMatrices& vm, const ScopeBufferFn& scopes);
     void render_linear_depth(Gpu& gpu, ID3D12GraphicsCommandList* cl, GBuffer& gb, const ViewMatrices& vm);
 

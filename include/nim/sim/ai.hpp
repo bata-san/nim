@@ -160,6 +160,9 @@ std::vector<AiEstimate> ai_estimates(const AiParams& p);
 enum class AiAlert : uint8_t { Unaware, Suspicious, Alerted };
 const char* ai_alert_name(AiAlert a);
 
+enum class AiAction : uint8_t { Patrol, Investigate, Search, Hold, Advance, Flank, Withdraw, Return, Charge, Surge, Recover, Count };
+const char* ai_action_name(AiAction action);
+
 struct AiAgent {
     size_t squad = 0, character = 0;   // MapGameplay::squads / characters
     std::array<float, 3> position{};
@@ -169,13 +172,15 @@ struct AiAgent {
     float wait = 0;                    // s left at the current patrol point
     float sight = 30;                  // m (by tier)
     float awareness = 0;               // 0..1 of the player
-    AiAlert alert = AiAlert::Unaware;  // from awareness; acted on only when the player is visible
+    AiAlert alert = AiAlert::Unaware;
+    AiAction action = AiAction::Patrol;
     bool sees_player = false;
     MotionChoice motion;
     float motion_time = 0;             // s into the current clip
     bool active = true;                // false until spawned (by distance, or its dropship) and after despawning
     bool riding = false;               // in its dropship's bay, not yet out (drawn on the ship; not active)
-    std::array<float, 3> home{};       // where it spawns
+    std::array<float, 3> home{};       // authored spawn point
+    std::array<float, 3> patrol_origin{}; // actual spawn or place reached after unloading
     std::optional<size_t> dropship;    // AiSimulation::dropships
     std::array<float, 3> seat{};       // its place in the ship's bay (ship space, x forward, z up from the origin)
     float exit = -1;                   // s into the drop from the ship's bay (>= 0 while leaving it)
@@ -183,11 +188,16 @@ struct AiAgent {
     std::vector<std::array<float, 3>> path;  // waypoints to the goal (A*, 3.73); empty: straight
     size_t path_next = 0;
     std::array<float, 3> last_seen{};  // last known player position when suspicious/alerted
-    bool has_last_seen = false;
+    float contact_until = 0;          // visual, audible or shared contact ends at this time
+    float next_sight = 0;
+    float next_decision = 0;
+    bool route_pending = false;
+    uint8_t formation_slot = 0;
+    bool holds_range = false;
+    bool closes_range = false;
     float stuck_time = 0;              // s spent blocked while trying to move
     float replan_timer = 0;            // s until next combat A* replan
     float strafe_dir = 1.0f;           // +1 / -1 lateral combat strafe direction
-    float strafe_timer = 0;            // s until flipping strafe_dir
     float preferred_range = 10.0f;     // m: desired combat stand-off distance (by archetype, 推定)
     bool is_compiler = false;          // pfhor_compiler (80A97147): hovering chamber patrol & aura surge
     float compiler_charge = 0;         // 0..1: Compiler aura/charge intensity (推定)
@@ -292,11 +302,18 @@ private:
     mutable bool grid_index_dirty_ = true;
     PathStats path_stats_;
     float search_budget_ = 0;  // A* searches available now
+    bool searched_this_step_ = false;
     std::array<float, 3> sample_area(size_t firing_area);
     void separate();
-    std::array<float, 3> nearest_objective_point(size_t squad, const std::array<float, 3>& to) const;
+    std::optional<std::array<float, 3>> objective_point(const AiAgent& a, const std::array<float, 3>& to) const;
+    bool plan_to(AiAgent& a, const std::array<float, 3>& dest);
+    float ground_tactics(AiAgent& a, float& face);
+    float compiler_tactics(AiAgent& a, float dt, float& face);
+    bool hover_clear(const AiAgent& a, const std::array<float, 3>& to) const;
+    void update_contacts(float dt, const std::array<float, 3>& player, bool audible);
     void perceive(const std::array<float, 3>& eye, float yaw, float range, float cos_half_fov, bool cone,
-                  const std::array<float, 3>& player, float dt, float& awareness, AiAlert& alert, bool& sees) const;
+                  const std::array<float, 3>& player, float dt, float& awareness, AiAlert& alert, bool& sees,
+                  bool audible, float* next_sight = nullptr) const;
 
     const MapGameplay& g_;
     AiParams params_;
@@ -317,6 +334,8 @@ private:
     void step_spawns(const std::array<float, 3>& player);
     bool spawn(AiAgent& a);
     std::vector<std::vector<size_t>> ground_squad_members_;
+    std::vector<std::vector<size_t>> squad_members_;
+    std::optional<std::array<float, 3>> previous_player_;
     std::vector<std::vector<std::array<float, 3>>> squad_homes_;
     std::vector<uint8_t> squad_members_far_;
     std::vector<float> spawn_retry_at_;

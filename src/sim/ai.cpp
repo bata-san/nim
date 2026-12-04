@@ -171,9 +171,12 @@ bool AiSimulation::line_of_sight(const std::array<float, 3>& eye, const std::arr
     if (std::ranges::none_of(grids_, [](const WalkGrid& g) { return g.w != 0; }) && patches_.empty()) return true;
     const float dx = target[0] - eye[0], dy = target[1] - eye[1], dz = target[2] - eye[2];
     const float d = std::hypot(dx, dy);
-    if (d < 1.5f) return true;
+    if (d < 0.001f) return true;
     const float z_hi = std::max(eye[2], target[2]) + 8.0f;
-    for (float s = 0.75f; s < d - 0.75f; s += 0.5f) {
+    const float inset = std::min(0.5f, d * 0.25f);
+    const int samples = std::max(1, int(std::ceil((d - 2 * inset) / 0.5f)));
+    for (int sample = 0; sample < samples; ++sample) {
+        const float s = inset + (float(sample) + 0.5f) * (d - 2 * inset) / float(samples);
         const float t = s / d;
         const float x = eye[0] + dx * t, y = eye[1] + dy * t, rz = eye[2] + dz * t;
         bool blocked = false;
@@ -318,8 +321,12 @@ std::vector<AiSimulation::GroundNeed> AiSimulation::uncovered() const {
             if (n.from_above == above && std::hypot(n.at[0] - p[0], n.at[1] - p[1]) < 6 && std::abs(n.at[2] - p[2]) < 1.5f) return;
         out.push_back({p, above});
     };
-    for (const auto& a : agents_)
-        if (!a.dropship && !open_at(a.position[0], a.position[1], a.position[2], 0.01f)) add(a.position, false);
+    for (const auto& a : agents_) {
+        if (a.dropship || open_at(a.position[0], a.position[1], a.position[2], 0.01f)) continue;
+        auto origin = a.position;
+        if (a.is_compiler) origin[2] += 1.4f;
+        add(origin, a.is_compiler);
+    }
     for (const auto& d : dropships_) {
         const float c = std::cos(d.yaw), s = std::sin(d.yaw);
         const float up = std::max(0.0f, params_.dropship_jump_up);
@@ -621,8 +628,8 @@ std::vector<AiEstimate> ai_estimates(const AiParams& p) {
         {"sight_miniboss", p.sight_miniboss, "m"},
         {"sight_boss", p.sight_boss, "m"},
         {"fov_degrees", p.fov_degrees, "full horizontal cone"},
-        {"vertical_limit", p.vertical_limit, "m height difference that blocks sight; no occlusion otherwise (no collision data)"},
-        {"hearing_range", p.hearing_range, "m, any direction"},
+        {"vertical_limit", p.vertical_limit, "m height difference that blocks sight; line of sight also checks the floor grids"},
+        {"hearing_range", p.hearing_range, "m, approximate contact from a moving visible-mode camera"},
         {"sight_rise", p.sight_rise, "awareness/s at point-blank, linear to 0 at sight range"},
         {"hearing_rise", p.hearing_rise, "awareness/s within hearing range"},
         {"decay", p.decay, "awareness/s lost when unnoticed"},
@@ -630,7 +637,10 @@ std::vector<AiEstimate> ai_estimates(const AiParams& p) {
         {"alerted_at", p.alerted_at, "awareness threshold"},
         {"drone_speed", p.drone_speed, "m/s along the patrol spline, back and forth"},
         {"drone_scan_range", p.drone_scan_range, "m, all around"},
-        {"movement", 0, "straight lines inside firing areas; no navmesh was found, so walls are ignored"},
+        {"movement", 0, "tactical destinations projected onto authored firing polygons and checked against sampled floor"},
+        {"visual_contact", 6, "s of visual contact memory; investigate last seen position, search the area, then return"},
+        {"squad_alert", 18, "m: a squad member with direct confirmed sight shares the contact"},
+        {"compiler_cycle", 4.3f, "s: charge 1.6, surge 0.95, recover 1.75; leash 14 m from the chamber spawn"},
         {"spawn", 0, "squads without a dropship spawn at their positions (member i at position i mod n) when the player comes within spawn_range; a member whose node is taken stands on the nearest open floor around it, 0.9 m from the others"},
         {"spawn_crowd", float(p.spawn_crowd), "active agents within 4 m of a squad's spawn nodes that make it wait to spawn (squads of several groups share staging spots; it spawns once they walk off)"},
         {"squad_alternatives", 0, "within a squad group, squads sharing a spawn node (or nodes within 2 m) are alternatives (fodder_squad / elite_squad ...): one of them, picked by the seed, spawns"},
@@ -692,6 +702,7 @@ AiSimulation::AiSimulation(const MapGameplay& g, AiParams params, uint64_t seed,
     held_.assign(g.squads.size(), 0);
     event_squad_.assign(g.squads.size(), 0);
     ground_squad_members_.resize(g.squads.size());
+    squad_members_.resize(g.squads.size());
     squad_homes_.resize(g.squads.size());
     spawn_retry_at_.assign(g.squads.size(), 0.0f);
     for (size_t s = 0; s < g.squads.size(); ++s)
@@ -826,8 +837,11 @@ AiSimulation::AiSimulation(const MapGameplay& g, AiParams params, uint64_t seed,
                 a.preferred_range = 10.0f;
             }
             a.strafe_dir = (agents_.size() % 2) ? 1.0f : -1.0f;
-            a.strafe_timer = std::uniform_real_distribution<float>(2.0f, 4.5f)(rng_);
+            a.formation_slot = uint8_t(m % 3);
+            a.holds_range = name.find("sniper") != std::string::npos || name.find("grenadier") != std::string::npos;
+            a.closes_range = a.preferred_range <= 6 || name.find("shield") != std::string::npos;
             a.wait = std::uniform_real_distribution<float>(0, params_.wait_max)(rng_);
+            squad_members_[s].push_back(agents_.size());
             if (!ship) ground_squad_members_[s].push_back(agents_.size());
             if (!std::ranges::contains(squad_homes_[s], a.home)) squad_homes_[s].push_back(a.home);
             agents_.push_back(a);
@@ -918,13 +932,13 @@ void AiSimulation::choose_goal(AiAgent& a) {
             if (partial) return;
         }
         if (searched) continue;
-        if (search_budget_ < 1) {
+        if (searched_this_step_ || search_budget_ < 1) {
             a.wait = std::uniform_real_distribution<float>(0.1f, 1.0f)(rng_);  // ask again soon
             ++path_stats_.deferred;
             return;
         }
         search_budget_ -= 1;
-        searched = true;
+        searched = searched_this_step_ = true;
         // The floor reachable from here (Dijkstra, 40 m): a point of the squad's areas in it.
         const float pick = std::uniform_real_distribution<float>(0, 1)(rng_);
         auto accept = [&](float x, float y, float z) {
@@ -958,42 +972,278 @@ std::array<float, 3> AiSimulation::sample_area(size_t index) {
     return p;
 }
 
-std::array<float, 3> AiSimulation::nearest_objective_point(size_t squad, const std::array<float, 3>& to) const {
-    std::array<float, 3> best{};
-    float bd = 1e18f;
-    for (const auto a : squad_areas_[squad])
-        for (const auto& tri : areas_[a].triangles) {
-            std::array<float, 3> c{};
-            for (size_t k = 0; k < 3; ++k) c[k] = (tri[0][k] + tri[1][k] + tri[2][k]) / 3;
-            for (const auto& p : {tri[0], tri[1], tri[2], c}) {
-                const float dx = p[0] - to[0], dy = p[1] - to[1], dz = p[2] - to[2];
-                if (const float d = dx * dx + dy * dy + dz * dz; d < bd) bd = d, best = p;
+// Project to the nearest point on an authored triangle, including its interior. Validate the
+// result against the floor grid so a covered corner or the polygon of another storey cannot win.
+std::optional<std::array<float, 3>> AiSimulation::objective_point(const AiAgent& a, const std::array<float, 3>& to) const {
+    std::optional<std::array<float, 3>> best;
+    float best_score = 1e18f;
+    const float r = radius(a);
+    for (const auto fa : squad_areas_[a.squad]) {
+        const WalkGrid* grid = walk_grid(fa);
+        auto consider = [&](std::array<float, 3> p) {
+            if (grid) {
+                if (const auto z = grid->walkable_surface(p[0], p[1], r)) p[2] = *z;
+                else return;
+            }
+            if (std::abs(p[2] - to[2]) > 2.5f) return;
+            const float dx = p[0] - to[0], dy = p[1] - to[1], dz = p[2] - to[2];
+            const float score = dx * dx + dy * dy + 4 * dz * dz;
+            if (score < best_score) best = p, best_score = score;
+        };
+        for (const auto& tri : areas_[fa].triangles) {
+            if (best_score < 1e-4f) return best;
+            const auto& [p0, p1, p2] = tri;
+            const float ax = p1[0] - p0[0], ay = p1[1] - p0[1], bx = p2[0] - p0[0], by = p2[1] - p0[1];
+            const float x = to[0] - p0[0], y = to[1] - p0[1], den = ax * by - ay * bx;
+            if (std::abs(den) < 1e-6f) continue;
+            const float u = (x * by - y * bx) / den, v = (ax * y - ay * x) / den;
+            if (u >= 0 && v >= 0 && u + v <= 1)
+                consider({to[0], to[1], p0[2] + u * (p1[2] - p0[2]) + v * (p2[2] - p0[2])});
+            std::array<float, 3> centre{};
+            for (size_t k = 0; k < 3; ++k) centre[k] = (p0[k] + p1[k] + p2[k]) / 3.0f;
+            consider(centre);
+            for (size_t e = 0; e < 3; ++e) {
+                const auto& start = tri[e];
+                const auto& end = tri[(e + 1) % 3];
+                const float dx = end[0] - start[0], dy = end[1] - start[1];
+                const float t = std::clamp(((to[0] - start[0]) * dx + (to[1] - start[1]) * dy) / (dx * dx + dy * dy), 0.0f, 1.0f);
+                std::array<float, 3> p{};
+                for (size_t k = 0; k < 3; ++k) p[k] = std::lerp(std::lerp(start[k], end[k], t), centre[k], 0.1f);
+                consider(p);
             }
         }
+    }
     return best;
 }
 
 void AiSimulation::perceive(const std::array<float, 3>& eye, float yaw, float range, float cos_half_fov, bool cone,
-                            const std::array<float, 3>& player, float dt, float& awareness, AiAlert& alert, bool& sees) const {
+                            const std::array<float, 3>& player, float dt, float& awareness, AiAlert& alert, bool& sees,
+                            bool audible, float* next_sight) const {
     const float dx = player[0] - eye[0], dy = player[1] - eye[1], dz = player[2] - eye[2];
     const float d = std::hypot(dx, dy);
     float rise = 0;
-    sees = false;
-    // An invisible camera (the default) is neither seen nor heard, however close: awareness only decays.
     const bool noticeable = !params_.player_invisible && std::abs(dz) < params_.vertical_limit;
-    if (noticeable && d < range) {
-        const bool inside = !cone || d < 1e-3f || (dx * std::cos(yaw) + dy * std::sin(yaw)) / d >= cos_half_fov;
-        if (inside && line_of_sight(eye, player)) {
-            sees = true;
-            rise += params_.sight_rise * (1 - d / range);
-        }
+    const bool inside = noticeable && d < range &&
+                        (!cone || d < 2 || dx * std::cos(yaw) + dy * std::sin(yaw) >= d * cos_half_fov);
+    if (!inside) sees = false;
+    else if (!next_sight || time_ >= *next_sight) {
+        sees = line_of_sight(eye, player);
+        if (next_sight) *next_sight = time_ + 0.10f + float((int(eye[0] * 8) ^ int(eye[1] * 8)) & 7) * 0.01f;
     }
-    if (noticeable && d < params_.hearing_range) rise += params_.hearing_rise;
+    if (sees) rise += params_.sight_rise * (1 - d / range);
+    if (noticeable && audible && d < params_.hearing_range && std::abs(dz) < 2.5f) rise += params_.hearing_rise;
     awareness = std::clamp(rise > 0 ? awareness + rise * dt : awareness - params_.decay * dt, 0.0f, 1.0f);
     // Hysteresis: an alerted enemy stays alerted until it falls below the suspicious threshold.
     if (awareness >= params_.alerted_at) alert = AiAlert::Alerted;
     else if (alert == AiAlert::Alerted && awareness >= params_.suspicious_at) alert = AiAlert::Alerted;
     else alert = awareness >= params_.suspicious_at ? AiAlert::Suspicious : AiAlert::Unaware;
+}
+
+const char* ai_action_name(AiAction action) {
+    constexpr const char* names[] = {"patrol", "investigate", "search", "hold", "advance", "flank",
+                                     "withdraw", "return", "charge", "surge", "recover"};
+    static_assert(std::size(names) == size_t(AiAction::Count));
+    return names[size_t(action)];
+}
+
+void AiSimulation::update_contacts(float dt, const std::array<float, 3>& player, bool audible) {
+    const float cos_half = std::cos(params_.fov_degrees * 0.5f * kPi / 180.0f);
+    for (auto& a : agents_) {
+        if (!a.active || a.exit >= 0) continue;
+        const float previous_sight = a.next_sight;
+        perceive({a.position[0], a.position[1], a.position[2] + 1.6f}, a.yaw, a.sight, cos_half, !a.is_compiler, player, dt,
+                 a.awareness, a.alert, a.sees_player, audible, &a.next_sight);
+        // A cached sight result can maintain attention between samples, but cannot reveal new positions.
+        if (a.sees_player && a.next_sight != previous_sight) {
+            a.last_seen = player;
+            a.contact_until = time_ + 6;
+        } else if (a.contact_until <= time_ + 3 && audible && std::abs(player[2] - a.position[2] - 1.6f) < 2.5f &&
+                   dist2d(a.position, player) < params_.hearing_range) {
+            a.last_seen = {std::round(player[0] / 2) * 2, std::round(player[1] / 2) * 2, player[2]};
+            a.contact_until = time_ + 3;
+        }
+    }
+    if (params_.player_invisible) return;
+    // Share only confirmed sight, once all members have sampled perception. Alert propagation
+    // cannot chain across rooms or depend on which spawn node appears first in the squad.
+    for (const auto& spotter : agents_) {
+        if (!spotter.active || spotter.exit >= 0 || !spotter.sees_player || spotter.alert != AiAlert::Alerted) continue;
+        for (const auto index : squad_members_[spotter.squad]) {
+            auto& mate = agents_[index];
+            if (!mate.active || mate.exit >= 0 || mate.sees_player || std::abs(mate.position[2] - spotter.position[2]) >= 5 ||
+                dist2d(mate.position, spotter.position) >= 18) continue;
+            mate.awareness = std::max(mate.awareness, params_.suspicious_at + 0.15f);
+            if (mate.alert == AiAlert::Unaware) mate.alert = AiAlert::Suspicious;
+            mate.last_seen = spotter.last_seen;
+            mate.contact_until = spotter.contact_until;
+        }
+    }
+}
+
+bool AiSimulation::plan_to(AiAgent& a, const std::array<float, 3>& dest) {
+    if (!a.route_pending && dist2d(a.goal, dest) < 0.45f && std::abs(a.goal[2] - dest[2]) < 0.4f) return true;
+    if (path_clear(a.position, dest, radius(a))) {
+        a.goal = dest;
+        a.path.clear();
+        a.path_next = 0;
+        a.route_pending = false;
+        return true;
+    }
+    a.route_pending = true;
+    if (searched_this_step_ || search_budget_ < 1 || time_ < a.replan_timer) return false;
+    search_budget_ -= 1;
+    searched_this_step_ = true;
+    a.replan_timer = time_ + 0.65f;
+    if (auto path = find_path(a.position, dest, radius(a), 1200)) {
+        a.goal = dest;
+        a.path = std::move(*path);
+        a.path_next = 0;
+        a.route_pending = false;
+        ++path_stats_.found;
+        return true;
+    }
+    ++path_stats_.failed;
+    return false;
+}
+
+float AiSimulation::ground_tactics(AiAgent& a, float& face) {
+    const auto face_point = [&](const std::array<float, 3>& point) {
+        return std::atan2(point[1] - a.position[1], point[0] - a.position[0]);
+    };
+    const bool contact = !params_.player_invisible && a.contact_until > time_ &&
+                         (a.alert != AiAlert::Unaware || a.action == AiAction::Search || a.action == AiAction::Investigate);
+    if (!contact && a.action == AiAction::Patrol) return 0;
+    const auto& focus = a.last_seen;
+    const float distance = dist2d(a.position, focus);
+    AiAction next = AiAction::Return;
+    if (contact && a.sees_player && a.alert == AiAlert::Alerted) {
+        const float reach = a.action == AiAction::Advance ? 1.03f : a.closes_range ? 1.15f : 1.3f;
+        const float retreat = a.action == AiAction::Withdraw ? 0.82f : 0.68f;
+        if (a.holds_range && distance < a.preferred_range * retreat) next = AiAction::Withdraw;
+        else if (distance > a.preferred_range * reach) next = AiAction::Advance;
+        else if (!a.holds_range && !a.closes_range && a.formation_slot != 0) next = AiAction::Flank;
+        else next = AiAction::Hold;
+    } else if (contact) {
+        next = distance > 2.0f && a.action != AiAction::Search ? AiAction::Investigate : AiAction::Search;
+    }
+
+    const bool changed = next != a.action;
+    if (changed) {
+        a.action = next;
+        a.goal = a.position;
+        a.path.clear();
+        a.path_next = 0;
+        a.route_pending = false;
+        a.next_decision = time_;
+    }
+    if (next == AiAction::Return && dist2d(a.position, a.patrol_origin) < 2) {
+        a.action = AiAction::Patrol;
+        a.wait = params_.wait_min;
+        return 0;
+    }
+    if (next != AiAction::Return) face = face_point(focus);
+    if (next == AiAction::Hold) return 0;
+
+    if (time_ >= a.next_decision) {
+        a.next_decision = time_ + 0.75f + 0.13f * float(a.formation_slot);
+        auto desired = a.position;
+        if (next == AiAction::Advance || next == AiAction::Withdraw || next == AiAction::Flank) {
+            const float sideways = float(a.formation_slot) * a.strafe_dir;
+            const float angle = face + kPi + (next == AiAction::Flank ? 0.40f : 0.15f) * sideways;
+            const float offset = next == AiAction::Flank ? std::min(distance, a.preferred_range) : a.preferred_range;
+            desired = {focus[0] + offset * std::cos(angle), focus[1] + offset * std::sin(angle), a.position[2]};
+        } else if (next == AiAction::Investigate) {
+            desired = {focus[0], focus[1], a.position[2]};
+        } else if (next == AiAction::Search) {
+            const float angle = time_ * 0.85f + float(a.formation_slot) * 2 * kPi / 3;
+            desired = {focus[0] + 3 * std::cos(angle), focus[1] + 3 * std::sin(angle), a.position[2]};
+        } else if (next == AiAction::Return) {
+            desired = a.patrol_origin;
+            if (const auto z = ground(desired[0], desired[1], desired[2])) desired[2] = *z;
+        }
+        const auto dest = next == AiAction::Return ? std::optional(desired) : objective_point(a, desired);
+        if (dest && !plan_to(a, *dest)) {
+            // A valid older route can finish while waiting for the global path budget.
+            a.next_decision = time_ + 0.23f + 0.09f * float(a.formation_slot);
+        }
+    }
+    if (next == AiAction::Search) face += a.strafe_dir * std::sin(time_ * 2.2f) * 1.1f;
+    if (next == AiAction::Advance || (next == AiAction::Investigate && a.alert == AiAlert::Alerted)) return run_speed(a);
+    return walk_speed(a);
+}
+
+bool AiSimulation::hover_clear(const AiAgent& a, const std::array<float, 3>& to) const {
+    const float d = dist2d(a.position, to);
+    if (d < 0.001f) return true;
+    const float r = radius(a);
+    const float x = (to[1] - a.position[1]) * r / d, y = (a.position[0] - to[0]) * r / d;
+    // Check the body at the hover height. A walkable floor at the actor's Z is unnecessary.
+    for (const float side : {0.0f, -1.0f, 1.0f})
+        if (!line_of_sight({a.position[0] + x * side, a.position[1] + y * side, a.position[2] + 0.4f},
+                           {to[0] + x * side, to[1] + y * side, to[2] + 0.4f})) return false;
+    return true;
+}
+
+float AiSimulation::compiler_tactics(AiAgent& a, float dt, float& face) {
+    const bool engaged = !params_.player_invisible && a.sees_player && a.alert == AiAlert::Alerted &&
+                         dist2d(a.home, a.last_seen) < 25 && std::abs(a.home[2] - a.last_seen[2]) < 5;
+    const float from_home = dist2d(a.position, a.home);
+    const AiAction previous = a.action;
+    if (engaged) {
+        if (previous != AiAction::Charge && previous != AiAction::Surge && previous != AiAction::Recover)
+            a.compiler_phase_time = 0;
+        else
+            a.compiler_phase_time = std::fmod(a.compiler_phase_time + dt, 4.3f);
+        a.action = a.compiler_phase_time < 1.6f ? AiAction::Charge : a.compiler_phase_time < 2.55f ? AiAction::Surge : AiAction::Recover;
+        face = std::atan2(a.last_seen[1] - a.position[1], a.last_seen[0] - a.position[0]);
+    } else if (previous == AiAction::Charge || previous == AiAction::Surge || from_home > 14) {
+        a.action = AiAction::Return;
+    } else if (previous == AiAction::Recover && a.compiler_charge > 0.07f) {
+        a.action = AiAction::Recover;
+    } else if (previous != AiAction::Return || from_home < 2) {
+        a.action = AiAction::Patrol;
+    }
+    const float charge = a.action == AiAction::Charge ? 0.35f + 0.65f * a.compiler_phase_time / 1.6f
+                         : a.action == AiAction::Surge ? 1.0f : 0.0f;
+    a.compiler_charge += (charge - a.compiler_charge) * std::min(1.0f, dt * 5);
+    if (previous != a.action) {
+        a.goal = a.position;
+        a.path.clear();
+        a.path_next = 0;
+        a.route_pending = false;
+        a.next_decision = time_;
+    }
+    if (a.action == AiAction::Charge || a.action == AiAction::Recover) return 0;
+    if (time_ >= a.next_decision) {
+        a.next_decision = time_ + 0.5f;
+        auto dest = a.patrol_origin;
+        if (a.action == AiAction::Surge) {
+            const float distance = dist2d(a.position, a.last_seen);
+            const float angle = face + a.strafe_dir * (distance < 5 ? 1.25f : 0.24f);
+            const float travel = std::clamp(distance - 3, 2.2f, 4.5f);
+            dest = {a.position[0] + travel * std::cos(angle), a.position[1] + travel * std::sin(angle), a.position[2]};
+            const float reach = dist2d(dest, a.patrol_origin);
+            if (reach > 14) {
+                dest[0] = std::lerp(a.patrol_origin[0], dest[0], 14 / reach);
+                dest[1] = std::lerp(a.patrol_origin[1], dest[1], 14 / reach);
+            }
+        } else if (a.action == AiAction::Patrol) {
+            if (dist2d(a.position, a.goal) > 0.6f) return 1.5f;
+            a.next_decision = time_ + std::uniform_real_distribution<float>(3, 6)(rng_);
+            const float theta = std::uniform_real_distribution<float>(-kPi, kPi)(rng_);
+            const float range = std::uniform_real_distribution<float>(5, 12)(rng_);
+            dest[0] += range * std::cos(theta);
+            dest[1] += range * std::sin(theta);
+        }
+        if (hover_clear(a, dest)) a.goal = dest;
+        else {
+            // A wall can stop the full surge. Try a shorter movement, or hold this phase.
+            dest[0] = std::lerp(a.position[0], dest[0], 0.4f);
+            dest[1] = std::lerp(a.position[1], dest[1], 0.4f);
+            a.goal = hover_clear(a, dest) ? dest : a.position;
+        }
+    }
+    return a.action == AiAction::Surge ? 3.5f : 1.5f;
 }
 
 // Bodies keep apart (推定; the engine's avoidance is not in game data): agents closer than the
@@ -1034,7 +1284,7 @@ void AiSimulation::separate() {
     }
     for (size_t i = 0; i < agents_.size(); ++i) {
         auto& a = agents_[i];
-        if (!a.active || a.exit >= 0) continue;
+        if (!a.active || a.exit >= 0 || a.is_compiler) continue;
         const float r = radius(a);
         if (push[i][0] != 0 || push[i][1] != 0) {
             const float nx = a.position[0] + push[i][0], ny = a.position[1] + push[i][1];
@@ -1284,6 +1534,16 @@ void AiSimulation::step_dropships(float dt, const std::array<float, 3>& player) 
                 continue;
             }
             a.riding = false;
+            if (!a.active) {
+                a.action = AiAction::Patrol;
+                a.contact_until = a.awareness = 0;
+                a.alert = AiAlert::Unaware;
+                a.sees_player = false;
+                a.route_pending = false;
+                a.next_decision = time_;
+                a.path.clear();
+                a.path_next = 0;
+            }
             a.active = true;
             const auto p = exit_pose(d, a, t);
             a.position = world(p.at);
@@ -1292,6 +1552,7 @@ void AiSimulation::step_dropships(float dt, const std::array<float, 3>& player) 
             a.velocity = {c * p.velocity[0] - s * p.velocity[1], s * p.velocity[0] + c * p.velocity[1], 0};
             if (!p.leaving) {
                 a.exit = -1;
+                a.patrol_origin = a.position;
                 a.goal = a.position;
                 a.velocity = {};
                 a.wait = std::uniform_real_distribution<float>(0.5f, params_.wait_min)(rng_);
@@ -1332,9 +1593,15 @@ bool AiSimulation::spawn(AiAgent& a) {
                 if ((!has_floor || reachable) && free_at(p))
                     a.position = p, placed = true;
             }
-        if (!placed) return false;
+        if (!placed) {
+            // The Compiler's authored node is a hover origin. A missing walkable cell must not
+            // suppress the encounter; its destinations still go through the normal floor checks.
+            if (!a.is_compiler || !free_at(a.home)) return false;
+            a.position = a.home;
+        }
     }
     a.active = true;
+    a.patrol_origin = a.position;
     a.goal = a.position;
     a.path.clear();
     a.path_next = 0;
@@ -1344,6 +1611,11 @@ bool AiSimulation::spawn(AiAgent& a) {
     a.sees_player = false;
     a.motion = MotionChoice{};
     a.motion_time = 0;
+    a.action = AiAction::Patrol;
+    a.contact_until = a.compiler_phase_time = a.compiler_charge = 0;
+    a.route_pending = false;
+    a.next_decision = time_;
+    a.next_sight = time_;
     a.wait = std::uniform_real_distribution<float>(0, params_.wait_max)(rng_);
     return true;
 }
@@ -1448,11 +1720,16 @@ bool AiSimulation::squad_present(size_t s) const {
 }
 
 void AiSimulation::step(float dt, const std::array<float, 3>& player) {
+    if (dt <= 0) return;
     time_ += dt;
+    searched_this_step_ = false;
     search_budget_ = std::min(search_budget_ + dt * 8, 2.0f);  // 8 path searches per simulated second
     step_spawns(player);
     step_dropships(dt, player);
-    const float cos_half = std::cos(params_.fov_degrees * 0.5f * kPi / 180.0f);
+    const float camera_motion = previous_player_ ? dist2d(*previous_player_, player) : 0;
+    const bool audible = !params_.player_invisible && camera_motion > dt * 0.45f && camera_motion < std::max(1.0f, dt * 8);
+    previous_player_ = player;
+    update_contacts(dt, player, audible);
     for (auto& a : agents_) {
         if (!a.active) continue;
         if (a.exit >= 0) {
@@ -1465,168 +1742,32 @@ void AiSimulation::step(float dt, const std::array<float, 3>& player) {
             else a.motion_time += dt * a.motion.rate;
             continue;
         }
-        perceive({a.position[0], a.position[1], a.position[2] + 1.6f}, a.yaw, a.sight, cos_half, true, player, dt, a.awareness,
-                 a.alert, a.sees_player);
-        if (a.sees_player) {
-            a.last_seen = player;
-            a.has_last_seen = true;
-        }
-        // Squad alert sharing (推定): an alerted member who sees the player alerts nearby squadmates.
-        if (!params_.player_invisible && a.alert == AiAlert::Alerted && a.sees_player) {
-            for (auto& mate : agents_) {
-                if (&mate == &a || !mate.active || mate.squad != a.squad || mate.exit >= 0) continue;
-                if (dist2d(mate.position, a.position) < 18.0f && std::abs(mate.position[2] - a.position[2]) < 5.0f) {
-                    mate.awareness = std::max(mate.awareness, params_.suspicious_at + 0.15f);
-                    if (mate.alert == AiAlert::Unaware) mate.alert = AiAlert::Suspicious;
-                    mate.last_seen = player;
-                    mate.has_last_seen = true;
-                }
-            }
-        }
-        const bool react = !params_.player_invisible && a.alert != AiAlert::Unaware;
-        a.replan_timer = std::max(0.0f, a.replan_timer - dt);
-        a.strafe_timer -= dt;
-        if (a.strafe_timer <= 0) {
-            a.strafe_dir = -a.strafe_dir;
-            a.strafe_timer = std::uniform_real_distribution<float>(2.5f, 4.5f)(rng_);
-        }
         float speed = 0;
-        std::array<float, 3> target = a.goal;
         float face = a.yaw;
         const float r = radius(a);
-        auto plan_to = [&](const std::array<float, 3>& dest) {
-            a.goal = dest;
-            if (path_clear(a.position, dest, r)) {
-                a.path.clear();
-                a.path_next = 0;
-                return;
-            }
-            if (a.replan_timer <= 0 && search_budget_ >= 1.0f) {
-                search_budget_ -= 1.0f;
-                a.replan_timer = 0.6f;
-                if (auto found = find_path(a.position, dest, r, 1200)) {
-                    a.path = std::move(*found);
-                    a.path_next = 0;
-                    ++path_stats_.found;
-                } else {
-                    a.path.clear();
-                    a.path_next = 0;
-                }
-            }
-        };
         if (a.is_compiler) {
-            // Compiler (80A97147) encounter behavior (推定): hovers around its Cryo chamber
-            // terminals at rest; charges its aura and orbits/surges when alerted.
-            if (react) {
-                const auto& focus = a.sees_player ? player : (a.has_last_seen ? a.last_seen : player);
-                face = std::atan2(focus[1] - a.position[1], focus[0] - a.position[0]);
-                if (a.alert == AiAlert::Alerted) {
-                    a.compiler_phase_time = std::fmod(a.compiler_phase_time + dt, 5.5f);
-                    const bool charging = a.compiler_phase_time < 3.5f;
-                    const float desired_charge = charging ? (0.4f + 0.6f * (a.compiler_phase_time / 3.5f))
-                                                          : (1.0f - 0.65f * ((a.compiler_phase_time - 3.5f) / 2.0f));
-                    a.compiler_charge += (desired_charge - a.compiler_charge) * std::min(1.0f, dt * 3.0f);
-                    const float dp = dist2d(a.position, focus);
-                    const float ang = std::atan2(a.position[1] - focus[1], a.position[0] - focus[0]) + a.strafe_dir * (charging ? 0.35f : 0.75f);
-                    std::array<float, 3> dest{focus[0] + a.preferred_range * std::cos(ang), focus[1] + a.preferred_range * std::sin(ang), a.position[2]};
-                    if (dp < a.preferred_range * 0.65f) {
-                        dest[0] = focus[0] + a.preferred_range * std::cos(ang - a.strafe_dir * 0.25f);
-                        dest[1] = focus[1] + a.preferred_range * std::sin(ang - a.strafe_dir * 0.25f);
-                    }
-                    plan_to(dest);
-                    speed = charging ? 1.8f : 3.2f;
-                } else {
-                    a.compiler_charge += (0.45f - a.compiler_charge) * std::min(1.0f, dt * 2.0f);
-                    if (dist2d(a.position, focus) > 2.5f) {
-                        plan_to(focus);
-                        speed = 1.4f;
-                    }
-                }
-            } else {
-                a.compiler_charge = std::max(0.0f, a.compiler_charge - dt * 0.5f);
-                a.compiler_phase_time = 0;
+            speed = compiler_tactics(a, dt, face);
+        } else if (!squad_areas_[a.squad].empty() &&
+                   (a.character >= motions_.size() || !motions_[a.character].locomotion.empty())) {
+            speed = ground_tactics(a, face);
+            if (a.action == AiAction::Patrol) {
                 if (a.wait > 0) {
                     a.wait -= dt;
-                    if (a.wait <= 0) {
-                        // Pick a chamber patrol point 6..14 m around home (matching the aura terminals).
-                        for (int attempt = 0; attempt < 16; ++attempt) {
-                            const float ang = std::uniform_real_distribution<float>(0, 2 * kPi)(rng_);
-                            const float rad = std::uniform_real_distribution<float>(5.0f, 13.0f)(rng_);
-                            std::array<float, 3> p{a.home[0] + rad * std::cos(ang), a.home[1] + rad * std::sin(ang), a.home[2]};
-                            if (const auto s = ground(p[0], p[1], a.home[2])) p[2] = *s;
-                            if (!ground(a.position[0], a.position[1], a.position[2]) || (open_at(p[0], p[1], p[2], r) && path_clear(a.position, p, r))) {
-                                a.goal = p;
-                                a.path.clear();
-                                a.path_next = 0;
-                                break;
-                            }
-                        }
-                    }
-                } else if (dist2d(a.position, a.goal) < 0.6f) {
-                    a.wait = std::uniform_real_distribution<float>(3.0f, 6.0f)(rng_);
+                    if (a.wait <= 0) choose_goal(a);
+                } else if (dist2d(a.position, a.goal) < 0.3f) {
+                    a.wait = std::uniform_real_distribution<float>(params_.wait_min, params_.wait_max)(rng_);
                 } else {
-                    speed = 1.5f;
-                }
-            }
-            target = a.goal;
-            while (a.path_next < a.path.size() && a.path_next + 1 < a.path.size() && dist2d(a.position, a.path[a.path_next]) < 0.6f) ++a.path_next;
-            if (a.path_next < a.path.size()) target = a.path[a.path_next];
-        } else if (react) {
-            const auto& focus = a.sees_player ? player : (a.has_last_seen ? a.last_seen : player);
-            face = std::atan2(focus[1] - a.position[1], focus[0] - a.position[0]);
-            if (a.alert == AiAlert::Alerted && !squad_areas_[a.squad].empty()) {
-                std::array<float, 3> dest = focus;
-                const float dp = dist2d(a.position, focus);
-                if (a.sees_player) {
-                    const float from_player = std::atan2(a.position[1] - focus[1], a.position[0] - focus[0]);
-                    if (dp < a.preferred_range * 0.7f) {
-                        // Too close: back off slightly while strafing.
-                        dest = {focus[0] + a.preferred_range * std::cos(from_player + a.strafe_dir * 0.25f),
-                                focus[1] + a.preferred_range * std::sin(from_player + a.strafe_dir * 0.25f), a.position[2]};
-                    } else if (dp <= a.preferred_range * 1.3f) {
-                        // In combat range: strafe laterally around the player.
-                        dest = {focus[0] + dp * std::cos(from_player + a.strafe_dir * 0.35f),
-                                focus[1] + dp * std::sin(from_player + a.strafe_dir * 0.35f), a.position[2]};
-                    } else {
-                        // Advance to preferred range with per-agent angular spread.
-                        const float spread = float((&a - agents_.data()) % 23) * 2.399963f;
-                        dest = {focus[0] + a.preferred_range * 0.85f * std::cos(spread),
-                                focus[1] + a.preferred_range * 0.85f * std::sin(spread), a.position[2]};
-                    }
-                    dest = nearest_objective_point(a.squad, dest);
-                    speed = dp > a.preferred_range * 1.3f ? run_speed(a) : walk_speed(a);
-                } else if (a.has_last_seen && dp > 2.0f) {
-                    dest = nearest_objective_point(a.squad, focus);
-                    speed = run_speed(a);
-                }
-                if (speed > 0) plan_to(dest);
-            } else if (a.alert == AiAlert::Suspicious && a.has_last_seen && !squad_areas_[a.squad].empty()) {
-                // Investigate last known player position instead of freezing in place.
-                const auto dest = nearest_objective_point(a.squad, focus);
-                if (dist2d(a.position, dest) > 2.0f) {
-                    plan_to(dest);
                     speed = walk_speed(a);
                 }
             }
-            target = a.goal;
-            while (a.path_next < a.path.size() && a.path_next + 1 < a.path.size() && dist2d(a.position, a.path[a.path_next]) < 0.5f) ++a.path_next;
-            if (a.path_next < a.path.size()) target = a.path[a.path_next];
-        } else if (!squad_areas_[a.squad].empty() && (a.character >= motions_.size() || !motions_[a.character].locomotion.empty())) {
-            if (a.wait > 0) {
-                a.wait -= dt;
-                if (a.wait <= 0) choose_goal(a);
-            } else if (dist2d(a.position, a.goal) < 0.3f) {
-                a.wait = std::uniform_real_distribution<float>(params_.wait_min, params_.wait_max)(rng_);
-            } else {
-                speed = walk_speed(a);
-            }
-            target = a.goal;
-            // Along the path's waypoints (the last is the goal).
-            while (a.path_next < a.path.size() && a.path_next + 1 < a.path.size() && dist2d(a.position, a.path[a.path_next]) < 0.5f) ++a.path_next;
-            if (a.path_next < a.path.size()) target = a.path[a.path_next];
+        } else if (a.sees_player && a.alert != AiAlert::Unaware) {
+            face = std::atan2(a.last_seen[1] - a.position[1], a.last_seen[0] - a.position[0]);
         }
+        const bool react = a.action != AiAction::Patrol && a.action != AiAction::Return;
+        while (a.path_next + 1 < a.path.size() && dist2d(a.position, a.path[a.path_next]) < 0.5f) ++a.path_next;
+        const auto& target = a.path_next < a.path.size() ? a.path[a.path_next] : a.goal;
         const float dx = target[0] - a.position[0], dy = target[1] - a.position[1], d = std::hypot(dx, dy);
-        if (speed > 0 && d > 0.3f && !react) face = std::atan2(dy, dx);
+        if (speed > 0 && d > 0.3f && (!react || (a.action == AiAction::Advance && d > 4))) face = std::atan2(dy, dx);
         const float turn = wrap_angle(face - a.yaw);
         const MotionSet* set = a.character < motions_.size() ? &motions_[a.character] : nullptr;
         // Turning in place with the character's own turn clip: started when the facing is off by more
@@ -1675,7 +1816,9 @@ void AiSimulation::step(float dt, const std::array<float, 3>& player) {
             auto next = a.position;
             next[0] += dir[0] * step;
             next[1] += dir[1] * step;
-            if (ground(a.position[0], a.position[1], a.position[2])) {
+            if (a.is_compiler) {
+                if (!hover_clear(a, next)) next = a.position;
+            } else if (ground(a.position[0], a.position[1], a.position[2])) {
                 // Enforce body-radius wall/container clearance (clamped when walking out of a tight
                 // spawn so the agent never moves deeper into a wall). Slide tangentially on block.
                 const float here_room = room_at(a.position[0], a.position[1], a.position[2]);
@@ -1713,7 +1856,10 @@ void AiSimulation::step(float dt, const std::array<float, 3>& player) {
                     a.stuck_time = 0;
                     a.path.clear();
                     a.path_next = 0;
-                    a.replan_timer = 0;
+                    a.replan_timer = time_;
+                    a.next_decision = time_;
+                    a.route_pending = true;
+                    a.goal = a.position;
                     if (!react) {
                         a.goal = a.position;
                         a.wait = 0.35f;
@@ -1729,7 +1875,8 @@ void AiSimulation::step(float dt, const std::array<float, 3>& player) {
             a.stuck_time = 0;
         }
         // On the floor under it (the surface nearest its height), where a grid or patch has one.
-        if (const auto s = ground(a.position[0], a.position[1], a.position[2])) a.position[2] = *s;
+        if (!a.is_compiler)
+            if (const auto s = ground(a.position[0], a.position[1], a.position[2])) a.position[2] = *s;
         // Motion: velocity in the object's frame (x forward, y left).
         const float c = std::cos(a.yaw), s = std::sin(a.yaw);
         const std::array<float, 2> local{a.velocity[0] * c + a.velocity[1] * s, -a.velocity[0] * s + a.velocity[1] * c};
@@ -1767,7 +1914,7 @@ void AiSimulation::step(float dt, const std::array<float, 3>& player) {
             }
             walked += seg;
         }
-        perceive(d.position, d.yaw, params_.drone_scan_range, -1, false, player, dt, d.awareness, d.alert, d.sees_player);
+        perceive(d.position, d.yaw, params_.drone_scan_range, -1, false, player, dt, d.awareness, d.alert, d.sees_player, false);
     }
 }
 

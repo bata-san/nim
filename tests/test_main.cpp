@@ -917,6 +917,84 @@ int main() {
         CHECK(m.technique(0, 0, t_base).value == 0x80A4BAEA);
     }
 
+    // Long- and short-range units respond differently to the same contact, then search and return.
+    {
+        MapGameplay gp;
+        gp.characters.resize(2);
+        gp.characters[0].name_estimate = "uesc_sniper";
+        gp.characters[1].name_estimate = "uesc_ghost";
+        auto& fa = gp.firing_areas.emplace_back();
+        fa.outline = {{-30, -30, 0}, {30, -30, 0}, {30, 30, 0}, {-30, 30, 0}};
+        fa.triangles = {{0, 1, 2}, {0, 2, 3}};
+        gp.objectives.push_back({0, {0}});
+        for (size_t i = 0; i < 2; ++i) {
+            auto& sq = gp.squads.emplace_back();
+            sq.objective = 0;
+            sq.members = {i};
+            sq.positions.push_back({{0, 0, 0}, {0, 0, 0, 1}});
+        }
+        AiParams p;
+        p.player_invisible = false;
+        p.fov_degrees = 360;
+        AiSimulation sim(gp, p, 9);
+        bool withdrew = false, advanced = false;
+        for (int i = 0; i < 50; ++i) {
+            sim.step(0.05f, {10, 0, 1.6f});
+            withdrew |= sim.agents()[0].action == AiAction::Withdraw;
+            advanced |= sim.agents()[1].action == AiAction::Advance;
+        }
+        CHECK(withdrew && advanced);
+        CHECK(sim.agents()[0].position[0] < -0.5f);
+        CHECK(sim.agents()[1].position[0] > 0.5f);
+        const auto contact = sim.agents()[0].last_seen;
+        sim.step(0.1f, {10, 7, 12});
+        CHECK(sim.agents()[0].action == AiAction::Investigate);
+        CHECK(sim.agents()[0].last_seen == contact);
+        bool searched = false, returned = false;
+        for (int i = 0; i < 200; ++i) {
+            sim.step(0.05f, {10, 7, 12});
+            searched |= sim.agents()[1].action == AiAction::Search;
+            returned |= sim.agents()[0].action == AiAction::Return;
+        }
+        CHECK(searched && returned);
+        CHECK(sim.agents()[0].last_seen == contact);
+    }
+
+    // An occluded member receives the spotter's contact only when it belongs to the squad.
+    {
+        MapGameplay gp;
+        gp.characters.resize(1);
+        auto& squad = gp.squads.emplace_back();
+        squad.members = {0, 0};
+        squad.positions = {{{0, 5, 0}, {0, 0, 0, 1}}, {{0, 0, 0}, {0, 0, 0, 1}}};
+        auto& outsider = gp.squads.emplace_back();
+        outsider.members = {0};
+        outsider.positions = {{{-2, 0, 0}, {0, 0, 0, 1}}};
+        AiParams p;
+        p.player_invisible = false;
+        p.fov_degrees = 360;
+        AiSimulation sim(gp, p, 42);
+        WalkGrid grid;
+        grid.x0 = grid.y0 = -10;
+        grid.w = grid.h = 80;
+        grid.cell = 0.25f;
+        grid.height.assign(6400, 0);
+        std::vector<uint8_t> free(6400, 1);
+        for (size_t y = 37; y < 44; ++y)
+            for (size_t x = 58; x < 62; ++x) {
+                grid.height[y * 80 + x] = 3;
+                free[y * 80 + x] = 0;
+            }
+        grid.set_free(free);
+        sim.add_ground_patch(std::move(grid));
+        for (int i = 0; i < 28; ++i) sim.step(0.05f, {8, 0, 1.6f});
+        const auto& agents = sim.agents();
+        CHECK(agents[0].alert == AiAlert::Alerted && agents[0].sees_player);
+        CHECK(agents[1].alert == AiAlert::Suspicious && !agents[1].sees_player);
+        CHECK(agents[1].last_seen == agents[0].last_seen);
+        CHECK(agents[2].alert == AiAlert::Unaware && !agents[2].sees_player);
+    }
+
     // AI wall-occluded line of sight and Compiler chamber patrol / alert charge.
     {
         MapGameplay gp;
@@ -946,12 +1024,31 @@ int main() {
         CHECK(!sim.line_of_sight({0, 0, 1.6f}, {6, 0, 1.6f}));  // blocked by 3 m wall
         CHECK(sim.line_of_sight({0, 0, 1.6f}, {0, 6, 1.6f}));   // open floor
 
-        // Compiler sees visible player on open side, becomes alerted, and charges up.
-        for (int k = 0; k < 40; ++k) sim.step(0.1f, {0, 6, 0});
-        CHECK(sim.agents().size() == 1);
-        CHECK(sim.agents()[0].is_compiler);
-        CHECK(sim.agents()[0].alert == AiAlert::Alerted);
-        CHECK(sim.agents()[0].compiler_charge > 0.3f);
+        // A stationary player behind the wall is neither seen nor heard.
+        for (int k = 0; k < 30; ++k) sim.step(0.1f, {6, 0, 1.6f});
+        CHECK(sim.agents()[0].alert == AiAlert::Unaware);
+        bool charged = false, surged = false, recovered = false;
+        for (int k = 0; k < 65; ++k) {
+            sim.step(0.1f, {0, 7, 1.6f});
+            const auto& a = sim.agents()[0];
+            charged |= a.action == AiAction::Charge && a.compiler_charge > 0.5f && a.velocity == decltype(a.velocity){};
+            surged |= a.action == AiAction::Surge && a.compiler_charge > 0.65f && std::hypot(a.velocity[0], a.velocity[1]) > 0.5f;
+            recovered |= a.action == AiAction::Recover && a.compiler_charge < 0.5f;
+        }
+        CHECK(sim.agents().size() == 1 && sim.agents()[0].is_compiler);
+        CHECK(charged && surged && recovered);
+
+        AiSimulation hover(gp, p, 42);
+        WalkGrid blocked;
+        blocked.x0 = blocked.y0 = -5;
+        blocked.w = blocked.h = 20;
+        blocked.cell = 0.5f;
+        blocked.height.assign(400, -2.5f);
+        blocked.set_free(std::vector<uint8_t>(400));
+        hover.add_ground_patch(std::move(blocked));
+        hover.hold_event_squads({0});
+        CHECK(hover.release_squad(0) == 1);
+        CHECK(hover.agents()[0].active && hover.agents()[0].position == gp.squads[0].positions[0].position);
     }
 
     if (g_failures) return 1;
