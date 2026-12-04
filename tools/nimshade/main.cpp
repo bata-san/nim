@@ -720,8 +720,8 @@ int run(int argc, char** argv) {
                 if (is_terrain) scene.add_mesh(gpu, std::move(*prepared[j]), layouts, std::span(&identity, 1));
                 else {
                     const auto& model = region[j - terrain.size()];
-                    // A map bake draws each mesh once, at its first placement.
-                    const auto rows = map_bake ? std::span(model.rows).first(std::min<size_t>(1, model.rows.size())) : std::span(model.rows);
+                    // A map bake draws each mesh once, at the placement jobs.txt names.
+                    const auto rows = map_bake ? std::span(model.rows).subspan(std::min(map_bake->row(j), model.rows.size() - 1), 1) : std::span(model.rows);
                     scene.add_mesh(gpu, std::move(*prepared[j]), layouts, rows, map_bake ? std::span<const float>{} : std::span<const float>(model.sky_order));
                     if (j - terrain.size() >= static_count && model.sky_order.empty()) ++entity_models_loaded;
                 }

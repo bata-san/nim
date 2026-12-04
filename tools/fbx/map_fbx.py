@@ -9,7 +9,7 @@ from mathutils import Matrix
 argv = sys.argv[sys.argv.index('--') + 1:]
 work, out, name, P = pathlib.Path(argv[0]), pathlib.Path(argv[1]), argv[2], int(argv[3])
 t0 = time.time()
-manifest = json.loads((work / 'manifest.json').read_text())
+exported = json.loads((work / 'meshes.json').read_text())  # map_export.py's selection
 layout = json.loads((work / 'layout.json').read_text())
 place = {int(j): v for j, v in layout['place'].items()}
 bpy.ops.wm.read_factory_settings(use_empty=True)
@@ -65,7 +65,7 @@ def material(page):
 meshes = {}
 total_faces = 0
 flipped = 0
-for m in manifest['meshes']:
+for m in exported:
     pos, nrm, guv, f = geometry(m)
     used, inv = np.unique(f, return_inverse=True)
     f = inv.reshape(-1, 3).astype(np.int32)
@@ -103,11 +103,17 @@ print('meshes', len(meshes), 'faces', total_faces, 'faces facing against their v
 
 root = bpy.data.collections.new(name)
 scene.collection.children.link(root)
+# Object names are TAG.ROW; a tag that stands for several meshes (an entity model's parts, as in the exp
+# activity maps) adds the job, so names stay unique and map_verify.py can match them.
+tags = {}
+for m in exported:
+    tags[m['tag']] = tags.get(m['tag'], 0) + 1
 objects = 0
-for m in manifest['meshes']:
+for m in exported:
     me = meshes[m['job']]
+    stem = m['tag'] if tags[m['tag']] == 1 else f'{m["tag"]}-{m["job"]}'
     for i, r in enumerate(m['rows']):
-        ob = bpy.data.objects.new(f'{m["tag"]}.{i}', me)
+        ob = bpy.data.objects.new(f'{stem}.{i}', me)
         ob.matrix_world = Matrix((r[0:4], r[4:8], r[8:12], (0, 0, 0, 1)))
         root.objects.link(ob)
         objects += 1

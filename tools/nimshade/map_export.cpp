@@ -268,9 +268,10 @@ Bake::Bake(const fs::path& page) {
         files_[job].emplace_back(group, chunk, e.path());
     }
     for (auto& [job, list] : files_) std::ranges::sort(list);
-    // jobs.txt ("job tag" per line): the mesh each job number stood for in the dump.
+    // jobs.txt ("job tag row" per line): the mesh each job number stood for in the dump, and the
+    // placement to draw it at.
     std::ifstream jobs(page / "jobs.txt");
-    for (size_t job; jobs >> job;) jobs >> tags_[job];
+    for (size_t job; jobs >> job;) jobs >> tags_[job] >> rows_[job];
 }
 
 bool Bake::apply(PreparedMesh& mesh, size_t job) const {

@@ -35,10 +35,13 @@ public:
     bool apply(PreparedMesh& mesh, size_t job) const;
     size_t meshes() const { return files_.size(); }
     bool has(size_t job) const { return files_.contains(job); }
+    // The placement (index into the dump's rows) a job is drawn at.
+    size_t row(size_t job) const { const auto it = rows_.find(job); return it == rows_.end() ? 0 : it->second; }
 
 private:
     std::map<size_t, std::vector<std::tuple<size_t, size_t, std::filesystem::path>>> files_;
     std::map<size_t, std::string> tags_;
+    std::map<size_t, size_t> rows_;
 };
 
 }  // namespace nim::map_export

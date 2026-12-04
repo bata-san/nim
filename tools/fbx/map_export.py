@@ -2,9 +2,13 @@
 # opaque materials are baked from the game's own shaders into packed texture atlases (PROGRESS 3.143).
 #
 #   python tools/fbx/map_export.py BUBBLE [--out DIR] [--name NAME] [--pages 32] [--page-size 4096]
+#          [--activity TAG [--activity-map N]] [--center x,y,z --radius R] [--max-density 256]
+#
+# --activity loads the activity's node tables as the GUI's mode selection does (the map as that
+# activity places it). --center/--radius keep the placements whose world bounds reach the sphere.
 #
 # Run from the repository root after `cmake --build build --config Release`. Needs Blender 4.5 and the
-# Windows SDK dxc.exe. Works in out/fbx-work/map-BUBBLE/ and writes DIR/NAME/ (game data: never commit).
+# Windows SDK dxc.exe. Works in out/fbx-work/map-NAME/ and writes DIR/NAME/ (game data: never commit).
 # Every step keeps its results, so a rerun continues where the last one stopped.
 #
 #  1. nimshade (NIM_MAP_EXPORT_DUMP) writes each mesh's object-space geometry, its SV_PrimitiveID ->
@@ -14,7 +18,7 @@
 #     map, capped at --max-mesh texels); the squares are packed without gaps into --page-size pages.
 #  4. One geometry shader per group and chunk of 5,461 primitives moves every triangle to its place
 #     in the page (gen_gs.py's method; the table is packed as 16-bit coordinates).
-#  5. nimshade (NIM_MAP_BAKE_DIR) draws each page's meshes at their first placement with the
+#  5. nimshade (NIM_MAP_BAKE_DIR) draws each page's meshes at one placement (nearest --center) with the
 #     original VS and PS; the G-buffer it writes is the page's texture set (finalize.py).
 #  6. Blender writes the FBX (one mesh per unique model, one object per placement sharing it) and
 #     reads it back to verify.
@@ -41,14 +45,21 @@ ap.add_argument('--max-mesh', type=int, default=2048)
 ap.add_argument('--workers', type=int, default=os.cpu_count())
 ap.add_argument('--unwrappers', type=int, default=8)
 ap.add_argument('--no-verify', action='store_true')
+ap.add_argument('--activity')
+ap.add_argument('--activity-map', type=int, default=0)
+ap.add_argument('--center')
+ap.add_argument('--radius', type=float, default=0)
+ap.add_argument('--max-density', type=float, default=1e9, help='texels per metre at most')
 args = ap.parse_args()
 bubble = args.bubble.upper()
 name = args.name or f'map_{bubble}'
-work = ROOT / 'out/fbx-work' / f'map-{bubble}'
+work = ROOT / 'out/fbx-work' / f'map-{name}'
 out = pathlib.Path(args.out) / name
 work.mkdir(parents=True, exist_ok=True)
 P = args.page_size
 os.environ['NIM_HEADLESS'] = '1'
+if args.activity:
+    MAP_FLAGS += ['--activity', args.activity.upper(), '--activity-map', str(args.activity_map)]
 
 
 def run(cmd, env=None, log=None, cwd=None):
@@ -70,9 +81,7 @@ if not (work / 'manifest.json').exists():
     step('dump geometry')
     run([NIMSHADE, bubble, work / 'probe', '--size', '256x256', *MAP_FLAGS], env={'NIM_MAP_EXPORT_DUMP': str(work), 'NIM_MAP_EXPORT_SHADERS': '1'}, log='dump.log')
 manifest = json.loads((work / 'manifest.json').read_text())
-meshes = manifest['meshes']
-step(f'{len(meshes)} meshes, {sum(len(m["rows"]) for m in meshes)} placements, '
-     f'{sum(g["tris"] for m in meshes for g in m["groups"])} triangles')
+step(f'map: {len(manifest["meshes"])} meshes, {sum(len(m["rows"]) for m in manifest["meshes"])} placements')
 
 
 def geometry(m):
@@ -91,6 +100,35 @@ def geometry(m):
         odd = np.frombuffer(b, '<u1', p, o); o += p
         groups.append((tris, prims, odd))
     return pos, nrm, uv, groups
+
+
+# ---- selection: the placements whose world bounds reach the sphere -----------------------------
+# meshes.json: the exported meshes, each with its kept rows and bake_row (the index, among the dump's
+# rows, of the placement the bake draws: the kept one nearest the centre).
+selection_file = work / 'meshes.json'
+if not selection_file.exists():
+    centre = np.array([float(v) for v in args.center.split(',')]) if args.center else None
+    selected = []
+    for m in manifest['meshes']:
+        rows = np.array(m['rows'], np.float64).reshape(-1, 3, 4)
+        if centre is None or args.radius <= 0:
+            keep = np.arange(len(rows))
+        else:
+            pos = geometry(m)[0]
+            lo, hi = pos.min(0).astype(np.float64), pos.max(0).astype(np.float64)
+            corners = np.array([[x, y, z] for x in (lo[0], hi[0]) for y in (lo[1], hi[1]) for z in (lo[2], hi[2])])
+            world = np.einsum('rij,cj->rci', rows[:, :, :3], corners) + rows[:, None, :, 3]
+            gap = np.maximum(0, np.maximum(world.min(1) - centre, centre - world.max(1)))
+            keep = np.nonzero(np.linalg.norm(gap, axis=1) <= args.radius)[0]
+        if not len(keep):
+            continue
+        ref = centre if centre is not None else rows[keep[0], :, 3]
+        near = keep[np.argmin(np.linalg.norm(rows[keep, :, 3] - ref, axis=1))]
+        selected.append({**m, 'rows': [m['rows'][i] for i in keep], 'bake_row': int(near), 'bake_at': rows[near, :, 3].tolist()})
+    selection_file.write_text(json.dumps(selected))
+meshes = json.loads(selection_file.read_text())
+step(f'export: {len(meshes)} meshes, {sum(len(m["rows"]) for m in meshes)} placements, '
+     f'{sum(g["tris"] for m in meshes for g in m["groups"])} triangles')
 
 
 # ---- 2. unwrap ---------------------------------------------------------------------------------
@@ -129,6 +167,7 @@ if not layout_file.exists():
         need[m['job']] = math.sqrt(area * scale * scale / max(used, 1e-6))
 
     def sizes(density):
+        density = min(density, args.max_density)
         return {j: int(min(args.max_mesh, max(args.min_mesh, 2 ** math.ceil(math.log2(max(1.0, n * density)))))) for j, n in need.items()}
 
     budget = args.pages * P * P
@@ -152,7 +191,7 @@ if not layout_file.exists():
             y |= ((k >> (2 * bit + 1)) & 1) << bit
         place[j] = [page, x * unit, y * unit, size[j]]
         cursor += n
-    layout_file.write_text(json.dumps({'density': lo, 'pages': page + 1, 'place': place}))
+    layout_file.write_text(json.dumps({'density': min(lo, args.max_density), 'pages': page + 1, 'place': place}))
 layout = json.loads(layout_file.read_text())
 place = {int(j): v for j, v in layout['place'].items()}
 pages = layout['pages']
@@ -294,7 +333,7 @@ def compile_one(src):
 for k in range(pages):
     (work / 'pages' / f'{k:03d}' / 'gs').mkdir(parents=True, exist_ok=True)
 for k in range(pages):  # the bake checks each job number against the dump's mesh tag
-    (work / 'pages' / f'{k:03d}' / 'gs' / 'jobs.txt').write_text(''.join(f'{m["job"]} {m["tag"]}\n' for m in meshes if place[m['job']][0] == k))
+    (work / 'pages' / f'{k:03d}' / 'gs' / 'jobs.txt').write_text(''.join(f'{m["job"]} {m["tag"]} {m["bake_row"]}\n' for m in meshes if place[m['job']][0] == k))
 step('write geometry shaders')
 with cf.ThreadPoolExecutor(args.workers) as ex:
     sources = [s for lst in ex.map(write_shaders, meshes) for s in lst]
@@ -315,7 +354,7 @@ for k in range(pages):
         continue
     group = by_page[k]
     # The camera stands near the page's first placements (推定: the shaders' view-distance terms).
-    centre = np.mean([[m['rows'][0][3], m['rows'][0][7], m['rows'][0][11]] for m in group], 0)
+    centre = np.mean([m['bake_at'] for m in group], 0)
     eye, look = centre + np.array([4.0, -4.0, 3.0]), centre
     step(f'bake page {k + 1}/{pages}: {len(group)} meshes')
     log = run([NIMSHADE, bubble, pdir / 'render', '--size', f'{P}x{P}', *MAP_FLAGS, '--eye', ','.join(f'{v:.3f}' for v in eye),
