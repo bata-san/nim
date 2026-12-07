@@ -50,6 +50,9 @@ ap.add_argument('--activity-map', type=int, default=0)
 ap.add_argument('--center')
 ap.add_argument('--radius', type=float, default=0)
 ap.add_argument('--max-density', type=float, default=1e9, help='texels per metre at most')
+ap.add_argument('--merge-tris', type=int, default=1000,
+                help='models of at most this many triangles are merged per cell instead of instanced (0: none)')
+ap.add_argument('--cell', type=float, default=32, help='merge cell size in metres')
 args = ap.parse_args()
 bubble = args.bubble.upper()
 name = args.name or f'map_{bubble}'
@@ -390,18 +393,47 @@ step(f'bake coverage: {total - missed} of {total} triangles ({missed} missed); m
 # ---- 6. FBX ------------------------------------------------------------------------------------
 out.mkdir(parents=True, exist_ok=True)
 (out / 'textures').mkdir(exist_ok=True)
-for k in range(pages):
-    for f in (work / 'pages' / f'{k:03d}' / 'tex').glob('*.png'):
-        dst = out / 'textures' / f'page{k:03d}_{f.name.removeprefix("opaque_")}'
-        if not dst.exists() or dst.stat().st_mtime < f.stat().st_mtime:
-            shutil.copy(f, dst)
+
+
+def deliver(k):
+    """The page's textures the material reads: base colour (RGB), roughness, and metallic / emission
+    colour only when the page has any (5 and 85 of the hangar's 128 pages). Blender keeps every image
+    at 4 bytes a texel whatever its channels, so the all-black images were a third of the memory.
+    Occlusion and the world-normal reference stay in the work folder: the material has no input
+    for them."""
+    from PIL import Image
+    tex = work / 'pages' / f'{k:03d}' / 'tex'
+    dst = lambda n: out / 'textures' / f'page{k:03d}_{n}.png'
+    src = tex / 'opaque_base_color.png'
+    base = dst('base_color')
+    if base.exists() and base.stat().st_mtime >= src.stat().st_mtime and Image.open(base).mode == 'RGB':
+        return  # delivered already (earlier runs wrote RGBA and every image)
+    Image.open(src).convert('RGB').save(dst('base_color'))
+    shutil.copy(tex / 'opaque_roughness.png', dst('roughness'))
+    for n, mode in (('metallic', 'L'), ('emission_color', 'RGB')):
+        if Image.open(tex / f'opaque_{n}.png').convert(mode).getbbox():
+            shutil.copy(tex / f'opaque_{n}.png', dst(n))
+        else:
+            dst(n).unlink(missing_ok=True)
+
+
+step('write textures')
+with cf.ThreadPoolExecutor(args.workers) as ex:
+    list(ex.map(deliver, range(pages)))
+keep = {f'page{k:03d}_{n}.png' for k in range(pages) for n in ('base_color', 'roughness', 'metallic', 'emission_color')}
+for f in (out / 'textures').glob('page*.png'):  # earlier layouts' textures (7 images a page)
+    if f.name not in keep:
+        f.unlink()
 fbx = out / f'{name}.fbx'
 # The FBX holds geometry, UVs and texture paths only: a rebake of some pages needs no new FBX.
-if not fbx.exists() or fbx.stat().st_mtime < layout_file.stat().st_mtime:
+newest = max(layout_file.stat().st_mtime, (TOOLS / 'map_fbx.py').stat().st_mtime)
+if not fbx.exists() or fbx.stat().st_mtime < newest:
     step('write FBX')
-    print(run([BLENDER, '-b', '--factory-startup', '--python', TOOLS / 'map_fbx.py', '--', work, out, name, P], log='fbx.log').strip().splitlines()[-1])
+    report = run([BLENDER, '-b', '--factory-startup', '--python', TOOLS / 'map_fbx.py', '--', work, out, name, P,
+                  args.merge_tris, args.cell], log='fbx.log')
+    print('\n'.join(l for l in report.splitlines() if l.startswith(('instanced', 'cells', 'wrote'))))
 if not args.no_verify:
     step('verify FBX')
-    print('\n'.join(run([BLENDER, '-b', '--factory-startup', '--python', TOOLS / 'map_verify.py', '--', work, fbx],
-                        log='verify.log').strip().splitlines()[-6:]))
+    report = run([BLENDER, '-b', '--factory-startup', '--python', TOOLS / 'map_verify.py', '--', work, fbx], log='verify.log')
+    print('\n'.join(l for l in report.splitlines() if l.startswith(('objects', 'placements', 'meshes', 'materials', 'instanced', 'cells', 'BakedUV'))))
 step(f'wrote {out}')
