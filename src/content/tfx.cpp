@@ -148,20 +148,24 @@ StaticMesh load_static_mesh(PackageManager& pm, TagHash tag) {
         size_t o = groups.data + size_t(i) * 6;
         m.groups.push_back({d.u16_at(o), d.u8_at(o + 2), d.u8_at(o + 3)});
     }
-    auto parts = d.vec_at(0x18);  // 12 bytes each
+    // The updated mesh record added group selectors before the part and buffer vectors.
+    const auto new_parts = d.typed_vec_at(0x30, 0x80808627, 12);
+    const bool expanded = new_parts.has_value() || d.typed_vec_at(0x40, 0x80808626, 16).has_value();
+    const auto parts = new_parts ? *new_parts : d.vec_at(expanded ? 0x30 : 0x18);
     for (uint64_t i = 0; i < parts.count; ++i) {
         size_t o = parts.data + size_t(i) * 12;
         m.parts.push_back({d.u32_at(o), d.u32_at(o + 4), d.u8_at(o + 8), d.u8_at(o + 10), d.u8_at(o + 11)});
     }
-    auto bufs = d.vec_at(0x28);  // 4 TagHashes each
+    auto bufs = d.vec_at(expanded ? 0x40 : 0x28);  // 4 TagHashes each
     for (uint64_t i = 0; i < bufs.count; ++i) {
         size_t o = bufs.data + size_t(i) * 16;
         m.buffers.push_back({d.tag_at(o), d.tag_at(o + 4), d.tag_at(o + 8), d.tag_at(o + 12)});
     }
-    for (int c = 0; c < 3; ++c) m.mesh_offset[c] = d.f32_at(0x40 + c * 4);
-    m.mesh_scale = d.f32_at(0x4C);
-    m.texcoord_scale = d.f32_at(0x50);
-    m.texcoord_offset = {d.f32_at(0x54), d.f32_at(0x58)};
+    const size_t transform = expanded ? 0x50 : 0x40;
+    for (int c = 0; c < 3; ++c) m.mesh_offset[c] = d.f32_at(transform + c * 4);
+    m.mesh_scale = d.f32_at(transform + 0x0C);
+    m.texcoord_scale = d.f32_at(transform + 0x10);
+    m.texcoord_offset = {d.f32_at(transform + 0x14), d.f32_at(transform + 0x18)};
     return m;
 }
 
@@ -1115,6 +1119,22 @@ std::vector<ShaderInput> shader_outputs(std::span<const uint8_t> bc) {
         }
     }
     return out;
+}
+
+bool shader_uses_direct_heap(std::span<const uint8_t> bc) {
+    BinaryReader reader(bc);
+    if (bc.size() < 32 || std::memcmp(bc.data(), "DXBC", 4) != 0) throw std::runtime_error("not DXBC");
+    const uint32_t parts = reader.u32_at(28);
+    if (parts > (bc.size() - 32) / 4) throw std::runtime_error("DXBC truncated part table");
+    for (uint32_t i = 0; i < parts; ++i) {
+        const size_t part = reader.u32_at(32 + size_t(i) * 4);
+        if (part > bc.size() || bc.size() - part < 8) throw std::runtime_error("DXBC truncated part");
+        if (std::memcmp(bc.data() + part, "SFI0", 4) != 0) continue;
+        if (reader.u32_at(part + 4) < 8) throw std::runtime_error("DXBC truncated feature flags");
+        // D3D_SHADER_REQUIRES_{RESOURCE,SAMPLER}_DESCRIPTOR_HEAP_INDEXING.
+        return (reader.u64_at(part + 8) & 0x06000000) != 0;
+    }
+    return false;
 }
 
 std::vector<ShaderBinding> shader_bindings(std::span<const uint8_t> bc) {

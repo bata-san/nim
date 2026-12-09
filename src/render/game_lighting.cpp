@@ -533,16 +533,22 @@ void GamePipeline::load(PackageManager& pm, Gpu& gpu, TagHash technique, std::sp
     const std::vector<ShaderStage> active_stages = compute_ ? std::vector{ShaderStage::Compute} :
         opt.stencil_volume ? std::vector{ShaderStage::Vertex} : std::vector{ShaderStage::Vertex, ShaderStage::Pixel};
 
-    for (ShaderStage which : active_stages) {
+    // Inspect all the active shaders before attempting to interpret shared TFX scopes.
+    for (const ShaderStage which : active_stages) {
+        const auto tag = t.stage(which).shader;
+        if (tag.is_none()) throw std::runtime_error(std::format("{}: missing game shader stage {}", technique.str(), unsigned(which)));
+        auto& code = which == ShaderStage::Vertex ? vs_code : which == ShaderStage::Compute ? cs_code : ps_code;
+        code = load_shader_bytecode(pm, tag);
+        if (shader_uses_direct_heap(code))
+            throw std::runtime_error(std::format("Game shader {} requires direct descriptor heap indexing", tag.str()));
+    }
+    for (const ShaderStage which : active_stages) {
         const auto& ts = t.stage(which);
-        if (ts.shader.is_none()) throw std::runtime_error(std::format("{}: missing {} shader", technique.str(),
-                                                                      which == ShaderStage::Vertex ? "vertex" : "pixel"));
         Stage st;
         st.which = which;
         st.tfx = ts;
-        auto code = load_shader_bytecode(pm, ts.shader);
+        const auto& code = which == ShaderStage::Vertex ? vs_code : which == ShaderStage::Compute ? cs_code : ps_code;
         st.bindings = shader_bindings(code);
-        (which == ShaderStage::Vertex ? vs_code : which == ShaderStage::Compute ? cs_code : ps_code) = std::move(code);
         const auto vis = which == ShaderStage::Vertex ? D3D12_SHADER_VISIBILITY_VERTEX : which == ShaderStage::Compute ? D3D12_SHADER_VISIBILITY_ALL : D3D12_SHADER_VISIBILITY_PIXEL;
 
         st.sources = resolve_stage_resources(t, which, scopes);

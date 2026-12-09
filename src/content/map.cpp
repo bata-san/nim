@@ -988,6 +988,21 @@ std::vector<MapEntry> list_maps(PackageManager& pm) {
     return out;
 }
 
+namespace {
+constexpr uint32_t kActivityMapRow = 0x8080AB3E;
+
+struct ActivityMapLayout {
+    TagReader::Vec maps;
+    size_t ambient;
+};
+
+ActivityMapLayout activity_map_layout(const TagReader& reader) {
+    if (const auto old = reader.typed_vec_at(0x50, kActivityMapRow, 0x38)) return {*old, 0x68};
+    if (const auto current = reader.typed_vec_at(0x60, kActivityMapRow, 0x38)) return {*current, 0x78};
+    return {{}, 0x68};
+}
+} // namespace
+
 std::vector<MapEntry> list_activity_maps(PackageManager& pm) {
     pm.build_hash64_index();
     std::vector<MapEntry> out;
@@ -1010,8 +1025,7 @@ std::vector<MapEntry> list_activity_maps(PackageManager& pm) {
       try {
         const auto data = pm.read(named.hash);
         TagReader r(data);
-        const auto maps = r.vec_at(0x50);
-        if (maps.count && maps.element_class != 0x8080AB3E) throw std::runtime_error("unknown activity map row class");
+        const auto maps = activity_map_layout(r).maps;
         for (uint64_t k = 0; k < maps.count; ++k) {
             const size_t row = maps.data + size_t(k) * 0x38;
             const auto refs = r.vec_at(row + 0x28);
@@ -1044,7 +1058,7 @@ std::vector<TagHash> load_activity_node_tables(PackageManager& pm, TagHash activ
         if (tag.is_none() || !activities.insert(tag).second) return;
         const auto data = pm.read(tag);
         TagReader r(data);
-        const auto maps = r.vec_at(0x50);
+        const auto [maps, ambient_offset] = activity_map_layout(r);
         for (uint64_t k = 0; k < maps.count; ++k) {
             const size_t row = maps.data + size_t(k) * 0x38;
             if (tag == activity && k != map_index) continue;
@@ -1076,8 +1090,9 @@ std::vector<TagHash> load_activity_node_tables(PackageManager& pm, TagHash activ
             }
             break;  // DEIMOS ambient lookup selects the first matching bubble_name
         }
-        const auto ambient = resolve_wide_hash(pm, r.u32_at(0x68), r.u64_at(0x70));
-        if (ambient) self(self, *ambient);
+        const auto ambient = resolve_wide_hash(pm, r.u32_at(ambient_offset), r.u64_at(ambient_offset + 8));
+        const auto* ambient_entry = ambient ? pm.entry(*ambient) : nullptr;
+        if (ambient_entry && ambient_entry->reference == 0x8080B386) self(self, *ambient);
     };
     load(load, activity);
     return {tables.begin(), tables.end()};

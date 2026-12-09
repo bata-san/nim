@@ -1678,7 +1678,7 @@ public:
     bool fx_enabled = true;
     bool game_ready = false;
     Engine engine = Engine::Game;
-    std::string render_error;
+    std::string render_error, lighting_error;
     LightingParams light{.vignette = true, .depth_of_field = true, .emissive_gain = 1.35f, .output_gamma = 0.85f};
     Camera cam;
     uint32_t view_w = 0, view_h = 0;
@@ -1894,12 +1894,14 @@ public:
             game_lighting.release(gpu);
             game_lighting.init(*pm, gpu);
             game_ready = true;
+            lighting_error.clear();
             info(ui::trf(ui::S::LogLighting, 
                              game_lighting.shading_technique().str()));
             for (const auto& n : game_lighting.notes()) info("  " + n);
         } catch (const std::exception& ex) {
             game_ready = false;
-            error(ui::trf(ui::S::ErrLighting, ex.what()));
+            lighting_error = ui::trf(ui::S::ErrLighting, ex.what());
+            error(lighting_error);
         }
 
     }
@@ -4257,10 +4259,11 @@ public:
             hud_text(dl, {origin.x + size.x - fs2.x - 10 * sc, origin.y + bar_h + 6 * sc + fs1.y}, IM_COL32(200, 200, 200, 255),
                      vram.c_str());
         }
-        if (!render_error.empty()) {
+        const auto& viewport_error = !lighting_error.empty() ? lighting_error : render_error;
+        if (!viewport_error.empty()) {
             hud_text(dl, {origin.x + 12 * sc, origin.y + bar_h + 12 * sc}, IM_COL32(255, 100, 100, 255),
                      ui::tr(ui::S::RenderStopped));
-            ImGui::TextWrapped("%s", render_error.c_str());
+            ImGui::TextWrapped("%s", viewport_error.c_str());
         }
         // bottom-left HUD / messages
         if (scene.loaded() && map_scene) draw_ai_overlay(dl, origin, size, sc);
@@ -6021,6 +6024,7 @@ struct BenchDriver {
     // Before the frame's UI: advances the phases. Returns true once the report is written.
     bool tick(App& app) {
         if (!active()) return false;
+        if (!app.lighting_error.empty()) return finish(app, app.lighting_error);
         place_camera(app);
         const double waited = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
         if (!g_prof.collecting) {

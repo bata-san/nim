@@ -872,6 +872,10 @@ PreparedMesh::Group build_group(PackageManager& pm, const Technique& tech, const
         scope_ptrs.push_back(&scopes[bit]);
     }
     g.scopes = std::move(available_scopes);
+    g.vs = load_shader_bytecode(pm, vs_stage.shader);
+    if (!ps_stage.shader.is_none()) g.ps = load_shader_bytecode(pm, ps_stage.shader);
+    if (shader_uses_direct_heap(g.vs) || (!g.ps.empty() && shader_uses_direct_heap(g.ps)))
+        throw std::runtime_error(std::format("Material {} requires direct descriptor heap indexing", tech.tag.str()));
     g.vs_sources = resolve_stage_resources(tech, ShaderStage::Vertex, scope_ptrs);
     g.ps_sources = resolve_stage_resources(tech, ShaderStage::Pixel, scope_ptrs);
     for (const auto& [slot, tag] : g.vs_sources.samplers) g.vs_samplers[slot] = load_sampler(pm, tag);
@@ -882,8 +886,6 @@ PreparedMesh::Group build_group(PackageManager& pm, const Technique& tech, const
     info.technique = tech.tag;
     info.vs = vs_stage.shader;
     info.ps = ps_stage.shader;
-    g.vs = load_shader_bytecode(pm, vs_stage.shader);
-    if (!ps_stage.shader.is_none()) g.ps = load_shader_bytecode(pm, ps_stage.shader);
     if (validate_entity_resources && !g.ps.empty()) {
         const auto bindings = shader_bindings(g.ps);
         const auto has_cb = [&](uint32_t reg) {

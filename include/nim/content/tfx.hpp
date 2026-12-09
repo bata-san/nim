@@ -291,6 +291,7 @@ struct ShaderBinding {
     uint32_t space = 0, lower = 0, upper = 0;
 };
 std::vector<ShaderBinding> shader_bindings(std::span<const uint8_t> dxbc);
+bool shader_uses_direct_heap(std::span<const uint8_t> dxbc);
 // Vertex inputs a shader declares (DXBC ISG1 part), system values excluded.
 struct ShaderInput {
     std::string semantic;

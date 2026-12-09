@@ -124,10 +124,30 @@ int main() {
     CHECK(v.data == 0x70);
     CHECK(v.element_class == 0x80800070);
     CHECK(tr.u32_at(v.data + 4) == 0xBBBB);
+    const auto typed = tr.typed_vec_at(0x08, 0x80800070, 4);
+    CHECK(typed && typed->data == v.data && typed->count == v.count);
+    CHECK(!tr.typed_vec_at(0x08, 0x80800070, 16));
+    CHECK(!tr.typed_vec_at(0x08, 0x80800071, 4));
+    CHECK(!tr.typed_vec_at(0x78, 0x80800070, 4));
     put64(0x60, 3);  // header count mismatch must be rejected
+    CHECK(!tr.typed_vec_at(0x08, 0x80800070, 4));
     threw = false;
     try { tr.vec_at(0x08); } catch (const std::runtime_error&) { threw = true; }
     CHECK(threw);
+
+    {
+        std::vector<uint8_t> dxbc(52);
+        std::memcpy(dxbc.data(), "DXBC", 4);
+        dxbc[28] = 1;
+        dxbc[32] = 36;
+        std::memcpy(dxbc.data() + 36, "SFI0", 4);
+        dxbc[40] = 8;
+        CHECK(!shader_uses_direct_heap(dxbc));
+        dxbc[47] = 2;
+        CHECK(shader_uses_direct_heap(dxbc));
+        dxbc[47] = 4;
+        CHECK(shader_uses_direct_heap(dxbc));
+    }
 
     // TFX VM: operand order (a - b with b on top), outputs, temps, permute, cubic.
     {

@@ -3,6 +3,7 @@
 #include "nim/core/tag_hash.hpp"
 
 #include <format>
+#include <optional>
 #include <span>
 #include <stdexcept>
 
@@ -33,6 +34,21 @@ public:
         v.element_class = u32_at(header + 8);
         v.data = header + 0x10;
         return v;
+    }
+
+    // Probe a layout variant without interpreting a scalar from the other version as a pointer.
+    std::optional<Vec> typed_vec_at(size_t off, uint32_t element_class, size_t stride) const {
+        const size_t size = span().size();
+        if (!stride || off > size || size - off < 16) return std::nullopt;
+        const uint64_t count = u64_at(off), relative = u64_at(off + 8);
+        const size_t base = off + 8;
+        if (!count || relative > size - base) return std::nullopt;
+        const size_t header = base + size_t(relative);
+        if (size - header < 16 || u64_at(header) != count || u32_at(header + 8) != element_class)
+            return std::nullopt;
+        const size_t data = header + 16;
+        if (count > (size - data) / stride) return std::nullopt;
+        return Vec{count, data, element_class};
     }
 
     size_t pointer_at(size_t off) const { return off + size_t(u64_at(off)); }
