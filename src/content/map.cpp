@@ -557,12 +557,16 @@ MapAtmosphere load_map_atmosphere(PackageManager& pm, const MapLayout& map) {
 }
 
 std::vector<MapCubemap> load_entity_preview_probes(PackageManager& pm) {
-    const TagHash orbit{0x80A76433};  // orbit_goliath_013b interior
-    const auto* entry = pm.entry(orbit);
-    if (!entry || entry->reference != kClassBubbleParent) return {};
+    // The interior keeps its activity map name across builds, while the bubble tag changes.
+    constexpr uint32_t kOrbitInterior = 0x9DFC0FFB;
+    const auto maps = list_activity_maps(pm);
+    const auto orbit = std::ranges::find_if(maps, [](const MapEntry& map) {
+        return map.bubble_name == kOrbitInterior && map.name.starts_with("orbit_goliath.");
+    });
+    if (orbit == maps.end()) return {};
     MapLayout preview;
-    preview.bubble = orbit;
-    find_instance_tags(pm, orbit, nullptr, &preview.node_tables);
+    preview.bubble = orbit->bubble;
+    find_instance_tags(pm, preview.bubble, nullptr, &preview.node_tables);
     auto probes = load_map_cubemaps(pm, preview);
     const auto at_origin = std::find_if(probes.begin(), probes.end(), [](const MapCubemap& probe) {
         for (size_t i = 0; i < 3; ++i) if (probe.lo[i] > 0 || probe.hi[i] < 0) return false;
