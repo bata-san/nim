@@ -78,7 +78,6 @@ struct MapStatic {
     // spawn tags (3.125); null = no selector, every part group drawn.
     std::shared_ptr<const RegionPermutations> regions;
 };
-inline constexpr uint32_t kBubbleOutpost = 0x80AF9550;  // exp_outpost
 inline constexpr uint32_t kClassMapDecals = 0x808081B2;
 struct MapDecal {
     TagHash collection, technique, index, vertex;

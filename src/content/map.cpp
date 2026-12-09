@@ -538,9 +538,15 @@ MapAtmosphere load_map_atmosphere(PackageManager& pm, const MapLayout& map) {
     // Maps the user confirmed are played at night in the game (Outpost). The sun path component's
     // +0x08 (0.5 = noon) is not the start time there, and the engine's time source is not in the
     // data: start such maps at the authored sky keyframe nearest to midnight (estimate).
-    if (map.bubble.value == kBubbleOutpost && !out.paths[0].empty()) {
-        out.default_time = out.night_time();
-        out.default_time_source = "user-confirmed night map: the sky keyframe nearest to midnight (half a day after the sun's highest point; estimate)";
+    if (!out.paths[0].empty() && package_of(pm, map.bubble).starts_with("w64_outpost_")) {
+        constexpr uint32_t kOutpostMapName = 0x2EA8FB98;
+        const auto maps = list_activity_maps(pm);
+        if (std::ranges::any_of(maps, [&](const MapEntry& entry) {
+            return entry.bubble == map.bubble && entry.bubble_name == kOutpostMapName;
+        })) {
+            out.default_time = out.night_time();
+            out.default_time_source = "user-confirmed night map: the sky keyframe nearest to midnight (half a day after the sun's highest point; estimate)";
+        }
     }
     // The world channels the inputs name: their slots in the world channel registry.
     std::set<const std::vector<SequencerInput>*> resolved;
