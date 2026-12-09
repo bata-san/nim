@@ -2233,24 +2233,42 @@ ParticleExpressionProgram read_particle_expression_program(std::span<const uint8
     const auto channels = vector(0x110, 0x80800070, 4);
     for (size_t i = 0; i < channels.count; ++i) out.channels.push_back(tag.u32_at(channels.data + i * 4));
     const auto bytes = vector(0x58, 0x80800009, 1);
-    for (size_t ip = 0; ip < bytes.count;) {
-        ParticleExpressionInstruction ins{ip, tag.u8_at(bytes.data + ip)};
-        // Verified operand widths for this expression dialect. It uses different
-        // field operations from the material TFX VM.
-        switch (ins.opcode) {
-        case 0x02: case 0x03: case 0x0C: case 0x0D: case 0x0F: case 0x13:
-        case 0x28: case 0x2A: case 0x4B: case 0x59: case 0x5F: break;
-        case 0x29: case 0x4E: ins.operand_count = 1; break;
-        case 0x42: case 0x43: case 0x45: case 0x46: case 0x48: ins.operand_count = 2; break;
-        case 0x4C: case 0x4D: ins.operand_count = 3; break;
-        case 0x56: ins.operand_count = 4; break;
-        default: throw std::runtime_error(std::format("Unknown particle expression opcode {:02X} at {:X}", ins.opcode, ip));
+    // Eight byte lengths partition the single expression vector. The runtime
+    // role of each section is still unknown.
+    size_t offset = 0;
+    for (size_t section_index = 0; section_index < out.sections.size(); ++section_index) {
+        auto& section = out.sections[section_index];
+        section.byte_offset = offset;
+        section.byte_count = tag.u16_at(0x78 + section_index * 2);
+        if (section.byte_count > bytes.count - offset)
+            throw std::runtime_error("Particle expression section lengths exceed bytecode size");
+        offset += section.byte_count;
+    }
+    if (offset != bytes.count)
+        throw std::runtime_error("Particle expression section lengths do not cover bytecode");
+    for (auto& section : out.sections) {
+        const size_t end = section.byte_offset + section.byte_count;
+        section.first_instruction = out.instructions.size();
+        for (size_t ip = section.byte_offset; ip < end;) {
+            ParticleExpressionInstruction ins{ip, tag.u8_at(bytes.data + ip)};
+            // Verified operand widths for this expression dialect. It uses different
+            // field operations from the material TFX VM.
+            switch (ins.opcode) {
+            case 0x02: case 0x03: case 0x0C: case 0x0D: case 0x0F: case 0x13:
+            case 0x28: case 0x2A: case 0x4B: case 0x59: case 0x5F: break;
+            case 0x29: case 0x4E: ins.operand_count = 1; break;
+            case 0x42: case 0x43: case 0x45: case 0x46: case 0x48: ins.operand_count = 2; break;
+            case 0x4C: case 0x4D: ins.operand_count = 3; break;
+            case 0x56: ins.operand_count = 4; break;
+            default: throw std::runtime_error(std::format("Unknown particle expression opcode {:02X} at {:X}", ins.opcode, ip));
+            }
+            if (ins.operand_count >= end - ip)
+                throw std::runtime_error(std::format("Truncated particle expression instruction at {:X}", ip));
+            for (size_t i = 0; i < ins.operand_count; ++i) ins.operands[i] = tag.u8_at(bytes.data + ip + i + 1);
+            out.instructions.push_back(ins);
+            ip += 1 + ins.operand_count;
         }
-        if (ins.operand_count >= bytes.count - ip)
-            throw std::runtime_error(std::format("Truncated particle expression instruction at {:X}", ip));
-        for (size_t i = 0; i < ins.operand_count; ++i) ins.operands[i] = tag.u8_at(bytes.data + ip + i + 1);
-        out.instructions.push_back(ins);
-        ip += 1 + ins.operand_count;
+        section.instruction_count = out.instructions.size() - section.first_instruction;
     }
     return out;
 }

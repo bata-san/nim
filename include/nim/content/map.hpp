@@ -482,7 +482,12 @@ struct ParticleExpressionInstruction {
     uint8_t opcode = 0, operand_count = 0;
     std::array<uint8_t, 4> operands{};
 };
+struct ParticleExpressionSection {
+    size_t byte_offset = 0, byte_count = 0;
+    size_t first_instruction = 0, instruction_count = 0;
+};
 struct ParticleExpressionProgram {
+    std::array<ParticleExpressionSection, 8> sections{};
     std::vector<std::array<float, 4>> initial, constants;
     std::vector<uint32_t> channels;
     std::vector<ParticleExpressionInstruction> instructions;

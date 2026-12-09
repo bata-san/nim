@@ -1382,6 +1382,11 @@ int cmd_particle_program(PackageManager& pm, TagHash tag) {
                  system.init.str(), system.update.str(), system.instance.str(), system.draw.str());
     std::println("{} initial vectors, {} constants, {} channels, {} instructions",
                  program.initial.size(), program.constants.size(), program.channels.size(), program.instructions.size());
+    for (size_t i = 0; i < program.sections.size(); ++i) {
+        const auto& section = program.sections[i];
+        std::println("  section {} @{:04X}: {} bytes, {} instructions",
+                     i, section.byte_offset, section.byte_count, section.instruction_count);
+    }
     for (const auto& ins : program.instructions) {
         std::print("{:04X}  {:02X}", ins.offset, ins.opcode);
         for (size_t i = 0; i < ins.operand_count; ++i) std::print(" {:02X}", ins.operands[i]);

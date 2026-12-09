@@ -51,6 +51,8 @@ int main() {
         write(0x128, uint32_t{0x811C9DC5});
         write(0x58, uint64_t{7});
         write(0x60, uint64_t{0x100});
+        write(0x78, uint16_t{3});
+        write(0x80, uint16_t{4});
         write(0x160, uint64_t{7});
         write(0x168, uint32_t{0x80800009});
         const std::array<uint8_t, 7> code{0x42, 1, 0, 0x4D, 1, 2, 7};
@@ -61,15 +63,22 @@ int main() {
             const auto& field = program.instructions[1];
             CHECK(field.offset == 3 && field.operand_count == 3 && field.operands[2] == 7);
         }
-        write(0x58, uint64_t{6});
-        write(0x160, uint64_t{6});
-        bool truncated = false;
-        try {
-            read_particle_expression_program(definition);
-        } catch (const std::runtime_error&) {
-            truncated = true;
-        }
-        CHECK(truncated);
+        CHECK(program.sections[0].instruction_count == 1);
+        CHECK(program.sections[1].byte_count == 0);
+        CHECK(program.sections[4].byte_offset == 3 && program.sections[4].first_instruction == 1);
+        CHECK(program.sections[4].byte_count == 4 && program.sections[4].instruction_count == 1);
+        const auto rejects_definition = [&] {
+            try {
+                read_particle_expression_program(definition);
+            } catch (const std::runtime_error&) {
+                return true;
+            }
+            return false;
+        };
+        write(0x80, uint16_t{3});
+        CHECK(rejects_definition());  // declared lengths leave one byte outside the sections
+        write(0x78, uint16_t{4});
+        CHECK(rejects_definition());  // the section boundary falls within a field instruction
     }
 
     // Direct heap writes use 16-bit operands and do not enter the numeric VM.
