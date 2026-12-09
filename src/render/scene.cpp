@@ -706,7 +706,7 @@ void StaticMeshScene::release(Gpu& gpu) {
     material_externs_.reset();
     sets_.clear();
     notes_.clear();
-    dynamic_ = dynamic_parts_ = assembled_ = false;
+    map_geometry_ = dynamic_ = dynamic_parts_ = assembled_ = false;
     skinned_ = skin_dirty_ = false;
     skin_poses_.clear();
     pending_equipment_.clear();
@@ -1258,7 +1258,25 @@ PreparedMesh prepare_dynamic_model(PackageManager& pm, TagHash tag, const Dynami
                     hidden[k] = 1;
                     ++out.region_hidden_parts;
                 }
+        std::array<uint8_t, kRenderStageCount> highest_lod{};
+        for (uint8_t stage : kDrawnStages) {
+            const size_t first = mesh.part_range[stage], last = std::min<size_t>(mesh.part_range[stage + 1], mesh.parts.size());
+            uint8_t available = 0;
+            for (size_t k = first; k < last; ++k) available |= mesh.parts[k].lod_category;
+            highest_lod[stage] = uint8_t(available & -int(available));
+        }
         {
+            const bool map_geometry = cache && cache->map_geometry;
+            const size_t index_width = bufs.ib.is_32bit ? 4 : 2;
+            const size_t index_count = bufs.ib.data.size() / index_width;
+            const auto identical_indices = [&](const DynamicMeshPart& a, const DynamicMeshPart& b) {
+                if (!a.index_count || a.primitive_type != b.primitive_type || a.flags != b.flags || a.index_count != b.index_count ||
+                    size_t(a.index_start) + a.index_count > index_count ||
+                    size_t(b.index_start) + b.index_count > index_count) return false;
+                return std::memcmp(bufs.ib.data.data() + size_t(a.index_start) * index_width,
+                                   bufs.ib.data.data() + size_t(b.index_start) * index_width,
+                                   size_t(a.index_count) * index_width) == 0;
+            };
             auto bounds = [&](const DynamicMeshPart& part) {
                 std::array<float, 6> bb{1e9f, 1e9f, 1e9f, -1e9f, -1e9f, -1e9f};
                 const size_t nidx = bufs.ib.data.size() / (bufs.ib.is_32bit ? 4 : 2);
@@ -1293,26 +1311,31 @@ PreparedMesh prepare_dynamic_model(PackageManager& pm, TagHash tag, const Dynami
                 for (size_t k = first; k < last; ++k) {
                     const auto& part = mesh.parts[k];
                     if (hidden[k]) continue;
+                    if (!map_geometry && highest_lod[stage] && !(part.lod_category & highest_lod[stage])) continue;
                     if (glyph_techniques.contains(part.technique.value) && !(part.flags & 0x380)) {
                         hidden[k] = 1;
                         continue;
                     }
-                    const auto bb = bounds(part);
+                    const auto bb = map_geometry ? bounds(part) : std::array<float, 6>{};
                     for (auto& [j, other_bb] : seen) {
                         const auto& other = mesh.parts[j];
                         if (other.technique != part.technique || other.variant_shader_index != part.variant_shader_index ||
                             (other.lod_category & part.lod_category) == 0)
                             continue;
-                        const uint32_t n = std::max(part.index_count, other.index_count);
-                        if (std::max(part.index_count, other.index_count) - std::min(part.index_count, other.index_count) > n / 20 + 2) continue;
-                        bool same = true;
-                        for (size_t c = 0; c < 6; ++c) same = same && std::abs(bb[c] - other_bb[c]) <= 64.0f;  // a few mm in quantized units
-                        if (!same) continue;
+                        if (map_geometry) {
+                            const uint32_t n = std::max(part.index_count, other.index_count);
+                            if (n - std::min(part.index_count, other.index_count) > n / 20 + 2) continue;
+                            bool same = true;
+                            for (size_t c = 0; c < 6; ++c) same = same && std::abs(bb[c] - other_bb[c]) <= 64.0f;
+                            if (!same) continue;
+                        } else if (!identical_indices(part, other)) {
+                            continue;
+                        }
                         // Keep the lowest external identifier (the regular role first).
                         const bool part_first = std::pair(part.lod_role != 1, part.external_identifier) < std::pair(other.lod_role != 1, other.external_identifier);
                         hidden[part_first ? j : k] = 1;
                         if (part_first) j = k, other_bb = bb;
-                        out.inferred_dynamic_lod = true;
+                        out.inferred_dynamic_lod |= map_geometry;
                         break;
                     }
                     if (!hidden[k] && std::ranges::none_of(seen, [&](const auto& e) { return e.first == k; })) seen.push_back({k, bb});
@@ -1322,9 +1345,7 @@ PreparedMesh prepare_dynamic_model(PackageManager& pm, TagHash tag, const Dynami
         for (uint8_t stage : kDrawnStages) {
             const size_t first = mesh.part_range[stage], last = std::min<size_t>(mesh.part_range[stage + 1], mesh.parts.size());
             {
-                uint8_t authored_lods = 0;
-                for (size_t k = first; k < last; ++k) authored_lods |= mesh.parts[k].lod_category;
-                const uint8_t highest = uint8_t(authored_lods & -int(authored_lods));
+                const uint8_t highest = highest_lod[stage];
                 for (size_t k = first; k < last; ++k) {
                     const DynamicMeshPart& dp = mesh.parts[k];
                     if (highest && !(dp.lod_category & highest)) continue;
@@ -1855,7 +1876,7 @@ PreparedMesh prepare_static_mesh(PackageManager& pm, TagHash tag, const ChannelV
     for (const auto& g : mesh.groups)
         if (drawn(g.render_stage))
             stage_lods[stage_slot(g.render_stage)] |= std::max<uint8_t>(1, mesh.parts.at(g.part_index).lod_category);
-    const bool all_lods = cache && cache->keep_static_lods_for_map;
+    const bool all_lods = cache && cache->map_geometry;
     for (size_t g = 0; g < mesh.groups.size(); ++g) {
         const auto& gr = mesh.groups[g];
         if (!drawn(gr.render_stage) || g >= mesh.techniques.size() || mesh.techniques[g].is_none()) continue;
@@ -2140,7 +2161,7 @@ PreparedMesh prepare_map_decal(PackageManager& pm, const MapDecal& decal,
 }
 
 void StaticMeshScene::upload(Gpu& gpu, PreparedMesh&& mesh, const std::vector<std::vector<InputElement>>& layouts) {
-    begin(gpu);
+    release(gpu);
     dynamic_ = mesh.dynamic;
     const std::array<float, 12> identity{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0};
     const TagHash tag = mesh.tag;
@@ -2182,8 +2203,9 @@ void StaticMeshScene::upload(Gpu& gpu, PreparedMesh&& mesh, const std::vector<st
     finish(gpu, tag, center, radius);
 }
 
-void StaticMeshScene::begin(Gpu& gpu) {
+void StaticMeshScene::begin_map(Gpu& gpu) {
     release(gpu);
+    map_geometry_ = true;
 }
 
 void StaticMeshScene::finish(Gpu& gpu, TagHash tag, V3 center, float radius) {
@@ -2198,7 +2220,7 @@ void StaticMeshScene::add_mesh(Gpu& gpu, PreparedMesh&& mesh, const std::vector<
                                std::span<const std::array<float, 12>> placements, std::span<const float> sky_order) {
     // These authored models are hidden in the map by user request, including activity placements.
     // 80B06EA9 is the red striped 75 m field volume placed by entity 80B0C913 on Dire Marsh.
-    if (!dynamic_ && mesh.dynamic && is_hidden_map_model(mesh.tag, mesh.direct_tfx)) return;
+    if (map_geometry_ && mesh.dynamic && is_hidden_map_model(mesh.tag, mesh.direct_tfx)) return;
     if (!sky_order.empty() && (!mesh.dynamic || sky_order.size() != placements.size()))
         throw std::invalid_argument("Sky order requires one key per dynamic placement");
     scopes_resolved_ = false;
@@ -2208,7 +2230,7 @@ void StaticMeshScene::add_mesh(Gpu& gpu, PreparedMesh&& mesh, const std::vector<
     const size_t uncullable = uncullable_opaque_.size();
     const size_t decals = decal_items_.size(), projected_decals = projected_decal_items_.size();
     try {
-        if (mesh.curtain_skeleton && !dynamic_ && adding_actor_ < 0 && sky_order.empty()) {
+        if (mesh.curtain_skeleton && map_geometry_ && adding_actor_ < 0 && sky_order.empty()) {
             for (const auto& rows : placements) {
                 PreparedMesh piece = mesh;
                 const size_t first_set = sets_.size();
@@ -2363,7 +2385,7 @@ void StaticMeshScene::add_mesh_parts(Gpu& gpu, PreparedMesh&& mesh, const std::v
     if (mesh.tag == AssetTag{0x80A4A511, 0x80A621F2}.in(mesh.direct_tfx) && mesh.region_hidden_parts)
         material_externs_->note_estimate("UESC turret mount: authored default permutation",
                                          "per-placement mount tags are unresolved");
-    if (mesh.curtain_skeleton && !dynamic_)
+    if (mesh.curtain_skeleton && map_geometry_)
         material_externs_->note_estimate("strip curtains: camera contact and hinge relaxation",
                                          "uses authored strip bones with an estimated contact radius and damping");
 
@@ -2399,7 +2421,7 @@ void StaticMeshScene::add_mesh_parts(Gpu& gpu, PreparedMesh&& mesh, const std::v
     uint32_t cull = UINT32_MAX;
     // Texture-space bakes draw every placement, whatever the camera sees (map export, 3.143).
     const bool bake = std::any_of(mesh.groups.begin(), mesh.groups.end(), [](const auto& g) { return !g.bake_gs.empty(); });
-    if (!bake && !mesh.projected_decals && (!mesh.dynamic || (!dynamic_ && sky_order.empty() && adding_actor_ < 0))) {
+    if (map_geometry_ && !bake && !mesh.projected_decals && (!mesh.dynamic || (sky_order.empty() && adding_actor_ < 0))) {
         CullGroup group;
         group.dynamic = mesh.dynamic;
         group.patrol_start = mesh.patrol_start;
@@ -2582,7 +2604,7 @@ void StaticMeshScene::add_mesh_parts(Gpu& gpu, PreparedMesh&& mesh, const std::v
     for (auto& g : mesh.groups) {
         // The Compiler aura terminal contains the aura as translucent mesh parts.
         // It has no active encounter in the map viewer; retain its body and indicators.
-        if (!dynamic_ && adding_actor_ < 0 && mesh.tag == AssetTag{0x80B0EE09, 0x80B3BFCC}.in(mesh.direct_tfx) &&
+        if (map_geometry_ && adding_actor_ < 0 && mesh.tag == AssetTag{0x80B0EE09, 0x80B3BFCC}.in(mesh.direct_tfx) &&
             g.ps_material.shader == AssetTag{0x80B0ED91, 0x80B3BF74}.in(mesh.direct_tfx)) continue;
       try {
         Item item;
@@ -4663,7 +4685,7 @@ bool StaticMeshScene::has_visible_light_grid() const {
 // origin with the model's skinning pack range (the half extent of its posed vertices) doubled.
 void StaticMeshScene::cull_actors(const ViewMatrices& vm) {
     actor_in_view_.assign(actors_.size(), 1);
-    if (vm.ortho > 0) return;
+    if (!map_geometry_ || vm.ortho > 0) return;
     const float kx = std::sqrt(vm.fx * vm.fx + 1), ky = std::sqrt(vm.fy * vm.fy + 1);
     constexpr float kShadowRange = 40;  // off-screen actors closer than this keep posing for the sun shadow
     for (size_t a = 0; a < actors_.size(); ++a) {
@@ -4701,7 +4723,7 @@ void StaticMeshScene::rebuild_visibility(const ViewMatrices& vm, uint32_t height
         for (const size_t index : projected_decal_items_) {
             auto& item = items_[index];
             float z = 0;
-            item.decal_visible = !outside(item.decal_volume->sphere, z);
+            item.decal_visible = !map_geometry_ || !outside(item.decal_volume->sphere, z);
         }
     auto& visible = visibility_[visibility_pass_];
     visible.opaque.clear();
@@ -4816,6 +4838,12 @@ void StaticMeshScene::rebuild_visibility(const ViewMatrices& vm, uint32_t height
                 visible.opaque.push_back(index);
                 if (items_[index].blended) visible.blended.push_back(index);
             }
+    }
+    if (shadow && !map_geometry_ && !dynamic_) {
+        // A standalone static asset still casts with its highest authored shadow parts.
+        for (size_t i = 0; i < items_.size(); ++i)
+            if (items_[i].stage == kStageShadow) visible.opaque.push_back(i);
+        return;
     }
     const auto& uncullable = moving_only ? moving_shadow_uncullable_ : uncullable_opaque_;
     const size_t first_uncullable = visible.opaque.size();

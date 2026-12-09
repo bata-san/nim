@@ -1198,7 +1198,7 @@ private:
                 if (!cache || cache->max_texture_dim != req.texture_cap) {
                     cache.emplace();
                     cache->max_texture_dim = req.texture_cap;
-                    cache->keep_static_lods_for_map = true;
+                    cache->map_geometry = true;
                 }
                 const auto center = req.center ? *req.center : !starts.empty() ? starts.front().position : map_focus(*layout);
                 // Lights, probes, FX, weather, sky and audio need only the layout: read them on a
@@ -2135,7 +2135,7 @@ public:
         particles.set_active_event(0);
         ai.release_events.clear();
         if (event_audio) event_audio->clear();
-        scene.begin(gpu);
+        scene.begin_map(gpu);
         anim.reset();
         channel_overrides.clear();
         const bool same = map_scene && map.bubble == m.bubble;

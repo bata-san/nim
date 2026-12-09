@@ -127,7 +127,7 @@ template <typename Map> void add_borrowed_clips(PackageManager& pm, const std::v
 
 namespace {
 ActorCharacter prepare_character_model(PackageManager& pm, const ActorSources& sources, const MotionSet& motion,
-                                       std::span<const std::pair<uint32_t, uint32_t>> tags) {
+                                       std::span<const std::pair<uint32_t, uint32_t>> tags, PrepareCache& map_cache) {
     ActorCharacter c;
     c.entity = motion.entity;
     c.motion = motion;
@@ -197,7 +197,7 @@ ActorCharacter prepare_character_model(PackageManager& pm, const ActorSources& s
                 }
         std::string why;
         for (const auto model : models) {
-            auto mesh = prepare_entity_preview(pm, model, sources.materials, sources.assemblies, -1, nullptr, nullptr, regions, tags);
+            auto mesh = prepare_entity_preview(pm, model, sources.materials, sources.assemblies, -1, nullptr, &map_cache, regions, tags);
             apply_defaults(mesh);
             if (mesh.no_drawable) {
                 why += std::format("{}{}: nothing drawable", why.empty() ? "" : "; ", model.str());
@@ -237,7 +237,7 @@ ActorCharacter prepare_character_model(PackageManager& pm, const ActorSources& s
                 return skinned;
             };
             for (const auto model : models) {
-                auto mesh = prepare_entity_preview(pm, model, sources.materials, sources.assemblies, -1, nullptr, nullptr, regions, tags);
+                auto mesh = prepare_entity_preview(pm, model, sources.materials, sources.assemblies, -1, nullptr, &map_cache, regions, tags);
                 apply_defaults(mesh);
                 if (mesh.no_drawable || !fits(mesh)) continue;
                 PreviewAnimation anim;
@@ -272,7 +272,8 @@ ActorCharacter prepare_character_model(PackageManager& pm, const ActorSources& s
 
 ActorCharacter prepare_actor_character(PackageManager& pm, const ActorSources& sources, const MotionSet& motion,
                                        std::span<const std::pair<uint32_t, uint32_t>> tags) {
-    ActorCharacter c = prepare_character_model(pm, sources, motion, tags);
+    PrepareCache map_cache{.map_geometry = true};
+    ActorCharacter c = prepare_character_model(pm, sources, motion, tags, map_cache);
     // The hand bones the weapon hold pose moves (3.117): every descendant of b_r_hand / b_l_hand
     // (fingers, b_r_grip), kept relative to the hand the body's clip places.
     if (c.binding && !c.hold_clip.is_none() && c.clips.contains(c.hold_clip)) {
@@ -300,7 +301,7 @@ ActorCharacter prepare_actor_character(PackageManager& pm, const ActorSources& s
             if (c.weapon && !c.weapon->visual.is_none() && grip != skeleton.hashes.end()) {
                 const auto models = entity_dynamic_models(pm, c.weapon->visual, sources);
                 if (!models.empty()) {
-                    auto gun = prepare_entity_preview(pm, models.front(), sources.materials, sources.assemblies);
+                    auto gun = prepare_entity_preview(pm, models.front(), sources.materials, sources.assemblies, -1, nullptr, &map_cache);
                     if (!gun.no_drawable) {
                         gun.attachments.clear();  // sights and other mods: not posed here
                         c.weapon_model = gun.tag;
@@ -356,11 +357,12 @@ ActorCharacter prepare_actor_drone(PackageManager& pm, const ActorSources& sourc
     }
     ActorCharacter c = prepare_actor_character(pm, sources, motion);
     if (c.mesh) return c;
+    PrepareCache map_cache{.map_geometry = true};
     // No clips fit (the scan drone has no motion set): its first dynamic model in its rest pose.
     try {
         c.models = entity_dynamic_models(pm, entity, sources);
         if (c.models.empty()) throw std::runtime_error("no dynamic model");
-        auto mesh = prepare_entity_preview(pm, c.models.front(), sources.materials, sources.assemblies);
+        auto mesh = prepare_entity_preview(pm, c.models.front(), sources.materials, sources.assemblies, -1, nullptr, &map_cache);
         if (mesh.no_drawable) throw std::runtime_error("nothing drawable");
         c.entity = entity;
         c.model = mesh.tag;
@@ -390,9 +392,10 @@ std::vector<TagHash> drone_entities(const MapGameplay& gameplay) {
 ActorDropship prepare_actor_dropship(PackageManager& pm, const ActorSources& sources, TagHash model,
                                      std::span<const TagHash> entities) {
     ActorDropship d;
+    PrepareCache map_cache{.map_geometry = true};
     d.model = model;
     try {
-        auto mesh = prepare_entity_preview(pm, model, sources.materials, sources.assemblies);
+        auto mesh = prepare_entity_preview(pm, model, sources.materials, sources.assemblies, -1, nullptr, &map_cache);
         if (mesh.no_drawable) throw std::runtime_error("nothing drawable");
         auto anim = prepare_preview_animation(pm, mesh, sources.rigs, sources.clips, {}, {}, &sources.motions);
         if (!anim || anim->clips.empty()) throw std::runtime_error("no clips fit its rig");

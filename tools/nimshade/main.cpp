@@ -569,8 +569,8 @@ int run(int argc, char** argv) {
         }
         PrepareCache cache;
         cache.max_texture_dim = map_texture_cap;
-        cache.keep_static_lods_for_map = true;
-        scene.begin(gpu);
+        cache.map_geometry = true;
+        scene.begin_map(gpu);
         std::map<std::string, size_t> failures;
         double prep_s = 0, add_s = 0;
         const auto terrain = map_terrain_region(map, focus, map_radius);

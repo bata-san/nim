@@ -306,7 +306,7 @@ struct PreviewAnimation {
 // textures shared by tag and capped at max_texture_dim (0 = full size), G-buffer parts only.
 struct PrepareCache {
     uint32_t max_texture_dim = 0;
-    bool keep_static_lods_for_map = false;  // the model view keeps only the highest authored LOD
+    bool map_geometry = false;  // allow distance LOD and inferred alternatives for map assets
     bool ready = false;
     std::shared_ptr<const std::vector<float4>> global_channels;
     std::shared_ptr<const std::vector<Scope>> scopes;
@@ -367,10 +367,10 @@ public:
         upload(gpu, prepare_mesh(pm, mesh), layouts);
     }
     void upload(Gpu& gpu, PreparedMesh&& mesh, const std::vector<std::vector<InputElement>>& layouts);
-    // Many static meshes in one scene (a map): begin, add_mesh per mesh with its world placements
+    // Many static meshes in one scene (a map): begin_map, add_mesh per mesh with its world placements
     // (3x4 rows: rotation * scale | translation), then finish. Materials, scopes and textures are
     // shared across meshes; each mesh is drawn instanced.
-    void begin(Gpu& gpu);
+    void begin_map(Gpu& gpu);
     void add_mesh(Gpu& gpu, PreparedMesh&& mesh, const std::vector<std::vector<InputElement>>& layouts,
                   std::span<const std::array<float, 12>> placements, std::span<const float> sky_order = {});
     void finish(Gpu& gpu, TagHash tag, V3 center, float radius);
@@ -761,6 +761,7 @@ private:
     void resolve_pipelines();
     std::map<std::tuple<uint64_t, uint8_t, uint8_t, uint8_t, bool, bool>, PipelineFuture> pipeline_cache_;
     std::array<float4, 20> model_cb_{};
+    bool map_geometry_ = false;     // world placements, subpixel culling and distance LOD
     bool dynamic_ = false;          // models in a single entity preview
     bool assembled_ = false;
     bool dynamic_parts_ = false;    // dynamic models placed among static meshes (map entities)

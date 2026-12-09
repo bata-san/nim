@@ -10,6 +10,7 @@ namespace nim {
 std::vector<PreparedEventTrack> prepare_event_tracks(PackageManager& pm, MapLayout& map) {
     if (map.event_groups.empty()) return {};
     const auto sources = index_actor_sources(pm);
+    PrepareCache map_cache{.map_geometry = true};
     const bool direct_tfx = uses_direct_tfx(pm);
     struct Resource {
         std::shared_ptr<const PreparedMesh> mesh;
@@ -41,7 +42,7 @@ std::vector<PreparedEventTrack> prepare_event_tracks(PackageManager& pm, MapLayo
             auto& r = it->second;
             if (fresh) {
                 try {
-                    auto mesh = prepare_entity_preview(pm, placement.model, sources.materials, sources.assemblies);
+                    auto mesh = prepare_entity_preview(pm, placement.model, sources.materials, sources.assemblies, -1, nullptr, &map_cache);
                     if (!mesh.no_drawable) {
                         decltype(prepare_preview_animation(pm, mesh, sources.rigs, sources.clips, placement.model)) binding;
                         if (sources.rigs.contains(placement.model.value) && !payload)
