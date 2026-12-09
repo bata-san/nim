@@ -86,7 +86,9 @@ std::vector<AnimationBoneGroup> read_bone_groups(const TagReader& r, size_t offs
     if (groups.element_class != 0x8080AE7F) return result;
     for (uint64_t i = 0; i < groups.count; ++i) {
         const size_t row = groups.data + size_t(i) * 8;
-        result.push_back({r.u32_at(row), r.u32_at(row + 4)});
+        // Updated clips use the upper half of the count word for flags. For
+        // example, the second Compiler group is 0x00010008 for eight nodes.
+        result.push_back({r.u32_at(row), r.u16_at(row + 4)});
     }
     return result;
 }
