@@ -5992,6 +5992,11 @@ struct BenchDriver {
     bool active() const { return frames && !done; }
     void configure(App& app) {
         if (radius >= 0) app.map.radius = radius <= 0 ? App::MapView::kUnlimited : radius;
+        // A bounded run must stream the region around the benchmark camera, just like nimshade.
+        if (app.pending_map && !app.pending_camera && (!camera_path.empty() || (eye && look))) {
+            place_camera(app);
+            app.pending_camera = app.cam;
+        }
         app.ai.enabled = ai;
         app.ai.visible = ai_visible;
         if (const char* a = std::getenv("NIM_BENCH_EVENT_AUTO")) app.event_auto = a[0] == '1';
