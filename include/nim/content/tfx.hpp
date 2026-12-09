@@ -37,6 +37,9 @@ struct TechniqueStage {
     std::vector<std::array<float, 4>> constants;     // constants the bytecode reads (push_const etc.)
     std::vector<std::array<float, 4>> cbuffer_init;  // initial cbuffer contents the bytecode then patches
     std::vector<TagHash> samplers;
+    std::vector<TfxHeapWrite> heap_writes;
+    std::vector<TagHash> heap_resources;
+    bool direct = false;
     int32_t cbuffer_slot = -1;
     TagHash cbuffer;
 };
@@ -55,6 +58,7 @@ struct Technique {
 
 std::optional<TagHash> resolve_wide_hash(PackageManager& pm, uint32_t hash32, uint64_t hash64);
 Technique load_technique(PackageManager& pm, TagHash tag);
+bool uses_direct_tfx(PackageManager& pm);
 
 // DXBC container (DXIL, SM6) for a shader header tag (the type-41 entry whose reference is the header).
 std::vector<uint8_t> load_shader_bytecode(PackageManager& pm, TagHash shader_header);

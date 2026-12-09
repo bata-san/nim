@@ -10,6 +10,19 @@
 #include <unordered_set>
 
 namespace nim {
+
+bool uses_direct_tfx(PackageManager& pm) {
+    return pm.direct_shader_resources([&] {
+        const auto globals = load_render_globals(pm);
+        const auto tag = globals.pipeline("global_lighting_and_shading");
+        if (tag.is_none()) return false;
+        const auto data = pm.read(tag);
+        const TagReader reader(data);
+        const auto shader = reader.tag_at(0x58 + size_t(ShaderStage::Pixel) * 0x88);
+        return !shader.is_none() && shader_uses_direct_heap(load_shader_bytecode(pm, shader));
+    });
+}
+
 namespace {
 
 constexpr uint32_t kNone = 0xFFFFFFFF;
@@ -26,8 +39,9 @@ constexpr const char* kSemantics[9] = {"POSITION", "BLENDWEIGHT", "BLENDINDICES"
                                        "TEXCOORD", "TANGENT",     "BINORMAL",     "COLOR"};
 
 // Reads a dynamic core (textures, bytecode, constants, samplers, cbuffer) starting at `core`.
-TechniqueStage read_core(PackageManager& pm, const TagReader& r, size_t core) {
+TechniqueStage read_core(PackageManager& pm, const TagReader& r, size_t core, bool direct, bool scope = false) {
     TechniqueStage st;
+    st.direct = direct;
 
     auto tex = r.vec_at(core + 0x00);  // 24-byte entries: u32 slot, pad, WideHash {u32 h32, pad, u64 h64}
     for (uint64_t i = 0; i < tex.count; ++i) {
@@ -36,6 +50,7 @@ TechniqueStage read_core(PackageManager& pm, const TagReader& r, size_t core) {
             st.textures.push_back({r.u32_at(e), *t});
     }
     auto bc = r.vec_at(core + 0x18);
+    if (bc.data > r.size() || bc.count > r.size() - bc.data) throw std::runtime_error("Truncated TFX bytecode");
     st.bytecode.assign(r.span().begin() + bc.data, r.span().begin() + bc.data + bc.count);
     auto k = r.vec_at(core + 0x28);
     st.constants.resize(size_t(k.count));
@@ -45,8 +60,29 @@ TechniqueStage read_core(PackageManager& pm, const TagReader& r, size_t core) {
     st.cbuffer_init.resize(size_t(init.count));
     for (uint64_t i = 0; i < init.count; ++i)
         for (int c = 0; c < 4; ++c) st.cbuffer_init[i][c] = r.f32_at(init.data + size_t(i) * 16 + c * 4);
-    auto smp = r.vec_at(core + 0x38);  // 16-byte entries, TagHash first
-    for (uint64_t i = 0; i < smp.count; ++i) st.samplers.push_back(r.tag_at(smp.data + size_t(i) * 16));
+    if (direct) {
+        try {
+            auto program = decode_heap_tfx(st.bytecode);
+            st.bytecode = std::move(program.values);
+            st.heap_writes = std::move(program.writes);
+        } catch (...) {
+            const auto direct_error = std::current_exception();
+            if (!scope) {
+                try {
+                    inspect_tfx_bindings(st.bytecode);  // fixed-binding shaders still ship
+                } catch (...) {
+                    std::rethrow_exception(direct_error);
+                }
+            }
+            st.direct = false;
+        }
+    }
+    auto smp = r.vec_at(core + 0x38);
+    for (uint64_t i = 0; i < smp.count; ++i) {
+        const size_t row = smp.data + size_t(i) * 16;
+        if (st.direct) st.heap_resources.push_back(resolve_wide_hash(pm, r.u32_at(row), r.u64_at(row + 8)).value_or(TagHash{}));
+        else st.samplers.push_back(r.tag_at(row));
+    }
     st.cbuffer_slot = int32_t(r.u32_at(core + 0x60));
     st.cbuffer = r.tag_at(core + 0x64);
     // A stage may keep its cbuffer contents in a separate buffer (header 32/7 -> data 40/7)
@@ -63,8 +99,8 @@ TechniqueStage read_core(PackageManager& pm, const TagReader& r, size_t core) {
     return st;
 }
 
-TechniqueStage read_stage(PackageManager& pm, const TagReader& r, size_t o) {
-    TechniqueStage st = read_core(pm, r, o + 8);
+TechniqueStage read_stage(PackageManager& pm, const TagReader& r, size_t o, bool direct) {
+    TechniqueStage st = read_core(pm, r, o + 8, direct);
     st.shader = r.tag_at(o);
     return st;
 }
@@ -101,7 +137,8 @@ Technique load_technique(PackageManager& pm, TagHash tag) {
     t.bind_mode = r.u32_at(0x08);
     t.used_scopes = r.u64_at(0x20);
     t.states = r.u32_at(0x30);
-    for (size_t s = 0; s < size_t(ShaderStage::Count); ++s) t.stages[s] = read_stage(pm, r, 0x58 + s * 0x88);
+    const bool direct = uses_direct_tfx(pm);
+    for (size_t s = 0; s < size_t(ShaderStage::Count); ++s) t.stages[s] = read_stage(pm, r, 0x58 + s * 0x88, direct);
     return t;
 }
 
@@ -178,6 +215,7 @@ DynamicModel load_dynamic_model(PackageManager& pm, TagHash tag) {
     TagReader r(bytes);
     auto meshes = r.vec_at(0x10);
     m.bone_count = r.u32_at(0x98);
+    const size_t stage_layout = uses_direct_tfx(pm) ? 0x66 : 0x64;
     for (uint64_t i = 0; i < meshes.count; ++i) {
         const size_t o = meshes.data + size_t(i) * 0x88;
         DynamicMesh dm;
@@ -203,7 +241,7 @@ DynamicModel load_dynamic_model(PackageManager& pm, TagHash tag) {
             dm.parts.push_back(p);
         }
         for (size_t s = 0; s <= kRenderStageCount; ++s) dm.part_range[s] = r.u16_at(o + 0x30 + s * 2);
-        for (size_t s = 0; s < kRenderStageCount; ++s) dm.input_layout[s] = r.u8_at(o + 0x64 + s);
+        for (size_t s = 0; s < kRenderStageCount; ++s) dm.input_layout[s] = r.u8_at(o + stage_layout + s);
         m.meshes.push_back(std::move(dm));
     }
     for (int c = 0; c < 4; ++c) {
@@ -945,7 +983,8 @@ Scope load_scope(PackageManager& pm, TagHash tag) {
     Scope s;
     s.tag = tag;
     s.name = c_string_at(r, r.pointer_at(0x08));
-    for (size_t i = 0; i < size_t(ScopeStage::Count); ++i) s.stages[i] = read_core(pm, r, 0x48 + i * 0x80);
+    const bool direct = uses_direct_tfx(pm);
+    for (size_t i = 0; i < size_t(ScopeStage::Count); ++i) s.stages[i] = read_core(pm, r, 0x48 + i * 0x80, direct, true);
     return s;
 }
 
@@ -980,7 +1019,7 @@ StageResourceSources resolve_stage_resources(const Technique& technique, ShaderS
     StageResourceSources result;
     auto apply = [&](const TechniqueStage& core, TagHash owner) {
         const auto assignments = inspect_tfx_bindings(core.bytecode);
-        for (const auto& texture : core.textures) {
+        if (!core.direct) for (const auto& texture : core.textures) {
             result.textures[texture.slot] = texture.texture;
             result.extern_textures.erase(texture.slot);
         }
@@ -993,7 +1032,7 @@ StageResourceSources resolve_stage_resources(const Technique& technique, ShaderS
             if (sampler.index >= core.samplers.size()) throw std::runtime_error("Shared sampler index out of bounds");
             result.samplers[sampler.slot] = core.samplers[sampler.index];
         }
-        if (!owner.is_none() && core.cbuffer_slot > 0 && (!core.cbuffer_init.empty() || !core.bytecode.empty()))
+        if (!owner.is_none() && core.cbuffer_slot > 0 && (!core.cbuffer_init.empty() || !core.bytecode.empty() || !core.heap_writes.empty()))
             result.cbuffer_scopes[uint32_t(core.cbuffer_slot)] = owner;
     };
     for (const auto* scope : scopes) {

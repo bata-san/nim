@@ -18,12 +18,12 @@ void check_hr(HRESULT hr, const char* what) {
 
 // ---- DescriptorAllocator ------------------------------------------------------------------------
 
-void DescriptorAllocator::init(ID3D12Device* device, uint32_t count) {
-    D3D12_DESCRIPTOR_HEAP_DESC hd{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, count, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE};
+void DescriptorAllocator::init(ID3D12Device* device, uint32_t count, D3D12_DESCRIPTOR_HEAP_TYPE type) {
+    D3D12_DESCRIPTOR_HEAP_DESC hd{type, count, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE};
     check_hr(device->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&heap_)), "CreateDescriptorHeap(srv)");
     cpu_ = heap_->GetCPUDescriptorHandleForHeapStart();
     gpu_ = heap_->GetGPUDescriptorHandleForHeapStart();
-    inc_ = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    inc_ = device->GetDescriptorHandleIncrementSize(type);
     free_ = {{0, count}};
 }
 
@@ -159,11 +159,21 @@ void Gpu::init_queue(uint32_t descriptors, ID3D12Device* queue_device) {
     event_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     if (!event_) check_hr(HRESULT_FROM_WIN32(GetLastError()), "CreateEventW");
     srv_.init(device_.Get(), descriptors);
+    samplers_.init(device_.Get(), 2048, D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER);
     transient_first_ = srv_.alloc(transient_per_frame_ * kFramesInFlight);
 
     dynamic_ = buffer(dynamic_per_frame_ * kFramesInFlight, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
     check_hr(dynamic_->Map(0, nullptr, reinterpret_cast<void**>(&dynamic_cpu_)), "Map(dynamic)");
     begin_frame(0);
+}
+
+uint32_t Gpu::sampler(const D3D12_SAMPLER_DESC& desc) {
+    for (const auto& [existing, index] : sampler_descriptors_)
+        if (std::memcmp(&existing, &desc, sizeof(desc)) == 0) return index;
+    const uint32_t index = samplers_.alloc(1);
+    device_->CreateSampler(&desc, samplers_.cpu(index));
+    sampler_descriptors_.emplace_back(desc, index);
+    return index;
 }
 
 uint64_t Gpu::signal() {

@@ -217,6 +217,92 @@ std::string disassemble_tfx(std::span<const uint8_t> bc) {
     return s;
 }
 
+TfxHeapProgram decode_heap_tfx(std::span<const uint8_t> bc, bool sequencer) {
+    TfxHeapProgram out;
+    auto u16 = [&](size_t i) { return uint16_t(bc[i] | (uint16_t(bc[i + 1]) << 8)); };
+    for (size_t i = 0; i < bc.size();) {
+        const uint8_t op = bc[i];
+        const auto need = [&](size_t count) {
+            if (count > bc.size() - i)
+                throw std::runtime_error(std::format("Truncated direct TFX instruction at {:X}", i));
+        };
+        if (sequencer && (op == 0x4A || op == 0x4C)) {
+            need(2);
+            out.values.insert(out.values.end(), bc.begin() + i, bc.begin() + i + 2);
+            i += 2;
+            continue;
+        }
+        if (op == 0x4D || op == 0x4F || op == 0x61 || op == 0x62) {
+            need(4);
+            const bool external = op == 0x4D || op == 0x4F;
+            const bool sampler = op == 0x62;
+            const uint8_t pop = bc[i + 3];
+            if (op == 0x4D && pop == 0x67) {
+                // An unused view in this scope permutation. Fixed-table writes may follow.
+                i += 4;
+                continue;
+            }
+            if (op == 0x4D && (pop == 0x59 || pop == 0x5B)) {
+                need(5);
+                out.values.insert(out.values.end(), bc.begin() + i, bc.begin() + i + 5);
+                i += 5;
+                continue;
+            }
+            const size_t dest = i + (sampler ? 4 : 5);
+            if ((sampler && pop != 0x5E) || (op == 0x4F && pop != 0x60) ||
+                (!sampler && op != 0x4F && pop != 0x5A && pop != 0x5C))
+                throw std::runtime_error(std::format("Unknown descriptor write {:02X}/{:02X} at {:X}", op, pop, i));
+            need(sampler ? 6 : 7);
+            TfxHeapWrite binding{sampler ? TfxHeapKind::Sampler : op == 0x4F ? TfxHeapKind::Uav : TfxHeapKind::Texture,
+                                 u16(dest)};
+            binding.view_type = sampler ? 0 : bc[i + 4];
+            binding.external = external;
+            if (external) binding.extern_id = bc[i + 1], binding.offset = bc[i + 2];
+            else binding.index = u16(i + 1);
+            out.writes.push_back(binding);
+            i += sampler ? 6 : 7;
+            continue;
+        }
+        if ((op >= 0x42 && op <= 0x49) || op == 0x64 || op == 0x65) {
+            need(3);
+            const auto index = u16(i + 1);
+            if (index > 255) throw std::runtime_error("Direct TFX index exceeds value VM capacity");
+            out.values.push_back(op >= 0x64 ? op - 1 : op);
+            out.values.push_back(uint8_t(index));
+            i += 3;
+            continue;
+        }
+        if (op == 0x68 || op == 0x69) {
+            need(4);
+            const auto index = u16(i + 1);
+            if (index > 255) throw std::runtime_error("Direct TFX texture operand exceeds value VM capacity");
+            out.values.insert(out.values.end(), {uint8_t(op - 1), uint8_t(index), bc[i + 3]});
+            i += 4;
+            continue;
+        }
+        if (op == 0x6A) {
+            need(3);
+            out.values.insert(out.values.end(), {0x69, bc[i + 1], bc[i + 2]});
+            i += 3;
+            continue;
+        }
+        if (op == 0x63) {
+            need(5);
+            out.values.push_back(0x62);
+            out.values.insert(out.values.end(), bc.begin() + i + 1, bc.begin() + i + 5);
+            i += 5;
+            continue;
+        }
+        const auto [name, size] = op_info(op);
+        if (!name || (op >= 0x59 && op < 0x80))
+            throw std::runtime_error(std::format("Unknown direct TFX opcode {:02X} at {:X}", op, i));
+        need(size);
+        out.values.insert(out.values.end(), bc.begin() + i, bc.begin() + i + size);
+        i += size;
+    }
+    return out;
+}
+
 TfxResult inspect_tfx_bindings(std::span<const uint8_t> bc) {
     TfxResult result;
     uint8_t id = 0, offset = 0, sampler = 0;

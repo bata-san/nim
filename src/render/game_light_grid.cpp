@@ -11,7 +11,7 @@ constexpr auto kRead = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOUR
 constexpr auto kWrite = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
 constexpr uint32_t kX = 16, kY = 16, kZ = 8, kCascades = 6, kSlices = 1 + kZ * kCascades;
 constexpr float kCell = 2;
-constexpr uint8_t kSampling = 68, kOverhead = 82;
+constexpr uint8_t kSampling = 68;
 
 ComPtr<ID3D12Resource> volume(Gpu& gpu, uint32_t w, DXGI_FORMAT format) {
     D3D12_RESOURCE_DESC desc{};
@@ -139,6 +139,7 @@ void GameLighting::render_light_grid(Gpu& gpu, ID3D12GraphicsCommandList* cl, co
         e.channels = channels;
         e.set_texture(ext::Deferred, 0xF8, hemi_.Get());
         auto* cover = overhead ? overhead_vsm_tex_.Get() : unshadowed_.Get();
+        const uint8_t kOverhead = direct_resources_ ? 81 : 82;
         e.set_texture(kOverhead, 0x08, cover);
         e.set(kOverhead, 0x10, overhead ? ext_.get_v(kOverhead, 0x10) : float4{0, 0, 0, 1});
         e.set(kOverhead, 0x20, overhead ? ext_.get_v(kOverhead, 0x20) : float4{0.5f, 0.5f, 0, 1});

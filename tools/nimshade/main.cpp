@@ -2251,7 +2251,14 @@ int run(int argc, char** argv) {
 
 // A crash's code and call stack on stderr (symbols when a PDB sits next to the executable).
 LONG WINAPI print_crash(EXCEPTION_POINTERS* info) {
-    std::fprintf(stderr, "crash: exception %08lX at %p\n", info->ExceptionRecord->ExceptionCode, info->ExceptionRecord->ExceptionAddress);
+    const auto address = info->ExceptionRecord->ExceptionAddress;
+    HMODULE module = nullptr;
+    wchar_t path[MAX_PATH]{};
+    if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                          reinterpret_cast<LPCWSTR>(address), &module))
+        GetModuleFileNameW(module, path, MAX_PATH);
+    std::fprintf(stderr, "crash: exception %08lX at %p (%ls+0x%llX)\n", info->ExceptionRecord->ExceptionCode, address,
+                 path, static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(address) - reinterpret_cast<uintptr_t>(module)));
     HANDLE process = GetCurrentProcess(), thread = GetCurrentThread();
     SymSetOptions(SYMOPT_LOAD_LINES | SYMOPT_UNDNAME);
     SymInitialize(process, nullptr, TRUE);
@@ -2281,6 +2288,7 @@ LONG WINAPI print_crash(EXCEPTION_POINTERS* info) {
 } // namespace
 
 int main(int argc, char** argv) {
+    if (std::getenv("NIM_HEADLESS_TRACE")) std::setvbuf(stdout, nullptr, _IONBF, 0);
     SetUnhandledExceptionFilter(print_crash);
     AddVectoredExceptionHandler(1, [](EXCEPTION_POINTERS* info) -> LONG {
         const auto code = info->ExceptionRecord->ExceptionCode;

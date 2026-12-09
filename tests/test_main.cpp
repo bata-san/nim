@@ -35,6 +35,45 @@ static int g_failures = 0;
     } while (0)
 
 int main() {
+    // Direct heap writes use 16-bit operands and do not enter the numeric VM.
+    {
+        const std::vector<uint8_t> program{
+            0x42, 0x03, 0x00,
+            0x61, 0x23, 0x01, 0x5A, 0x03, 0x0E, 0x00,
+            0x62, 0x56, 0x00, 0x5E, 0x29, 0x00,
+            0x4D, 0x03, 0x1A, 0x5C, 0x02, 0x15, 0x00,
+            0x4F, 0x04, 0x07, 0x60, 0x01, 0x16, 0x00,
+            0x64, 0x02, 0x00,
+        };
+        const auto decoded = decode_heap_tfx(program);
+        const std::vector<uint8_t> values{0x42, 0x03, 0x63, 0x02};
+        CHECK(decoded.values == values);
+        CHECK(decoded.writes.size() == 4);
+        if (decoded.writes.size() == 4) {
+            const auto& texture = decoded.writes[0];
+            CHECK(texture.kind == TfxHeapKind::Texture && texture.index == 0x123 && texture.reg == 0x0E);
+            CHECK(!texture.external && texture.view_type == 3);
+            const auto& sampler = decoded.writes[1];
+            CHECK(sampler.kind == TfxHeapKind::Sampler && sampler.index == 0x56 && sampler.reg == 0x29);
+            const auto& external = decoded.writes[2];
+            CHECK(external.external && external.extern_id == 3 && external.offset == 0x1A && external.reg == 0x15);
+            CHECK(decoded.writes[3].kind == TfxHeapKind::Uav && decoded.writes[3].external);
+        }
+        const std::vector<uint8_t> sequencer{0x42, 0, 0, 0x4C, 0};
+        const std::vector<uint8_t> sequencer_values{0x42, 0, 0x4C, 0};
+        CHECK(decode_heap_tfx(sequencer, true).values == sequencer_values);
+        const std::vector<uint8_t> mixed{0x4D, 3, 0x13, 0x67, 0x4D, 3, 0x13, 0x59, 0x0A};
+        const auto legacy = inspect_tfx_bindings(decode_heap_tfx(mixed).values);
+        CHECK(legacy.extern_textures.size() == 1 && legacy.extern_textures.front().slot == 0x0A);
+        bool rejected = false;
+        try {
+            decode_heap_tfx(std::span(program).subspan(3, 6));
+        } catch (const std::runtime_error&) {
+            rejected = true;
+        }
+        CHECK(rejected);
+    }
+
     // A room takes precedence over its encompassing region, including with a rotated placement.
     {
         const std::array regions{

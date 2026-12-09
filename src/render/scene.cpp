@@ -399,7 +399,7 @@ UINT scope_root_parameter(ShaderStage stage, uint32_t reg) {
 
 ComPtr<ID3D12RootSignature> make_gbuffer_root_signature(ID3D12Device* dev, bool dynamic = false,
     const std::map<uint32_t, SamplerDesc>& vs_samplers = {}, const std::map<uint32_t, SamplerDesc>& ps_samplers = {},
-    bool split_reflection = false) {
+    bool split_reflection = false, bool direct = false) {
     constexpr uint32_t cube_slot = 26;
     D3D12_DESCRIPTOR_RANGE ps_ranges[2] = {{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, split_reflection ? cube_slot : 32, 0, 0, 0},
                                          {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 30 - cube_slot, cube_slot + 2, 0, cube_slot + 2}};
@@ -461,6 +461,7 @@ ComPtr<ID3D12RootSignature> make_gbuffer_root_signature(ID3D12Device* dev, bool 
     }
     D3D12_ROOT_SIGNATURE_DESC desc{base_params + uint32_t(split_reflection), params.data(), UINT(samplers.size()), samplers.data(),
         D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT};
+    if (direct) desc.Flags |= D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED | D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED;
     ComPtr<ID3DBlob> blob, errors;
     check_hr(D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &blob, &errors), "Original material root signature");
     ComPtr<ID3D12RootSignature> signature;
@@ -654,6 +655,7 @@ void StaticMeshScene::release(Gpu& gpu) {
     pending_pipelines_.clear();
     transparent_draw_scratch_.clear();
     items_.clear();
+    direct_materials_ = false;
     transparent_items_.clear();
     distortion_items_.clear();
     distortion_draws_ = 0;
@@ -874,8 +876,6 @@ PreparedMesh::Group build_group(PackageManager& pm, const Technique& tech, const
     g.scopes = std::move(available_scopes);
     g.vs = load_shader_bytecode(pm, vs_stage.shader);
     if (!ps_stage.shader.is_none()) g.ps = load_shader_bytecode(pm, ps_stage.shader);
-    if (shader_uses_direct_heap(g.vs) || (!g.ps.empty() && shader_uses_direct_heap(g.ps)))
-        throw std::runtime_error(std::format("Material {} requires direct descriptor heap indexing", tech.tag.str()));
     g.vs_sources = resolve_stage_resources(tech, ShaderStage::Vertex, scope_ptrs);
     g.ps_sources = resolve_stage_resources(tech, ShaderStage::Pixel, scope_ptrs);
     for (const auto& [slot, tag] : g.vs_sources.samplers) g.vs_samplers[slot] = load_sampler(pm, tag);
@@ -937,6 +937,21 @@ PreparedMesh::Group build_group(PackageManager& pm, const Technique& tech, const
     }
     for (const auto& [slot, tag] : g.vs_sources.textures)
         g.vs_textures[slot] = cached_texture(pm, tag, texture_cache);
+    auto load_heap = [&](const TechniqueStage& stage, auto& textures, auto& samplers, bool pixel) {
+        for (const auto& write : stage.heap_writes) {
+            if (write.external) continue;
+            const auto tag = stage.heap_resources.at(write.index);
+            if (tag.is_none()) throw std::runtime_error(std::format("{}: unresolved material heap resource {}", tech.tag.str(), write.index));
+            if (write.kind == TfxHeapKind::Sampler) samplers[write.reg] = load_sampler(pm, tag);
+            else {
+                auto tx = cached_texture(pm, tag, texture_cache);
+                if (pixel) info.textures.push_back({write.index, tag, tx->dxgi_format, tx->width, tx->height, tx->mip_count, {}});
+                textures[write.index] = std::move(tx);
+            }
+        }
+    };
+    load_heap(ps_stage, g.ps_heap_textures, g.ps_heap_samplers, true);
+    load_heap(vs_stage, g.vs_heap_textures, g.vs_heap_samplers, false);
     // A missing sampler must not silently select an anisotropic or linear preset.
     for (auto [code, samplers] : {std::pair{&g.vs, &g.vs_samplers}, std::pair{&g.ps, &g.ps_samplers}}) {
         if (code->empty()) continue;
@@ -2531,17 +2546,17 @@ void StaticMeshScene::add_mesh_parts(Gpu& gpu, PreparedMesh&& mesh, const std::v
     auto& shared_textures = texture_cache_;
     auto& shared_roots = root_cache_;
     auto& shared_pipelines = pipeline_cache_;
+    auto upload_texture = [&](TagHash tag, const Texture& texture) -> ComPtr<ID3D12Resource> {
+        if (const auto found = shared_textures.find(tag.value); !tag.is_none() && found != shared_textures.end())
+            return found->second;
+        auto resource = gpu.texture(texture);
+        if (!tag.is_none()) shared_textures.emplace(tag.value, resource);
+        return resource;
+    };
     auto upload_textures = [&](const auto& source, const StageResourceSources& sources, auto& destination) {
         ProfileScope profile_textures("add.texture_upload");
-        for (const auto& [slot, tx] : source) {
-            const TagHash tag = sources.textures.at(slot);
-            auto found = shared_textures.find(tag.value);
-            if (!tag.is_none() && found != shared_textures.end()) destination[slot] = found->second;
-            else {
-                destination[slot] = gpu.texture(*tx);
-                if (!tag.is_none()) shared_textures.emplace(tag.value, destination[slot]);
-            }
-        }
+        for (const auto& [slot, texture] : source)
+            destination[slot] = upload_texture(sources.textures.at(slot), *texture);
     };
     const size_t first_item = items_.size();
     std::string first_unsupported_part;
@@ -2581,8 +2596,9 @@ void StaticMeshScene::add_mesh_parts(Gpu& gpu, PreparedMesh&& mesh, const std::v
         item.vs_material = std::move(g.vs_material);
         item.ps_material = std::move(g.ps_material);
         std::vector<std::pair<uint32_t, const Texture*>> atlases;
-        for (const auto& [slot, texture] : g.textures)
-            if (texture->tile_count > 1) atlases.emplace_back(slot, texture.get());
+        for (const auto* textures : {&g.textures, &g.ps_heap_textures})
+            for (const auto& [slot, texture] : *textures)
+                if (texture->tile_count > 1) atlases.emplace_back(slot, texture.get());
         if (!atlases.empty()) {
             const auto atlas_operands = tfx_animated_atlas_operands(item.ps_material.bytecode);
             for (const auto& operands : atlas_operands) {
@@ -2607,6 +2623,10 @@ void StaticMeshScene::add_mesh_parts(Gpu& gpu, PreparedMesh&& mesh, const std::v
         item.ps_sources = std::move(g.ps_sources);
         upload_textures(g.textures, item.ps_sources, item.textures);
         upload_textures(g.vs_textures, item.vs_sources, item.vs_textures);
+        for (const auto& [index, texture] : g.vs_heap_textures)
+            item.vs_heap_textures[index] = upload_texture(item.vs_material.heap_resources.at(index), *texture);
+        for (const auto& [index, texture] : g.ps_heap_textures)
+            item.ps_heap_textures[index] = upload_texture(item.ps_material.heap_resources.at(index), *texture);
         const auto vs_reflection = reflect(g.info.vs, g.vs);
         const auto ps_reflection = reflect(g.info.ps, g.ps);
         for (auto [reflection, registers] : {std::pair{vs_reflection.get(), &item.vs_cbvs}, std::pair{ps_reflection.get(), &item.ps_cbvs}}) {
@@ -2617,6 +2637,12 @@ void StaticMeshScene::add_mesh_parts(Gpu& gpu, PreparedMesh&& mesh, const std::v
                     registers->push_back(binding.lower);
                 }
             }
+        }
+        const bool direct = item.ps_material.direct || item.vs_material.direct;
+        item.heap_chunk = direct && !mesh.dynamic && !mesh.projected_decals && shader_uses_direct_heap(g.vs);
+        if (direct) {
+            for (const auto& [reg, sampler] : g.vs_heap_samplers) item.vs_heap_samplers[reg] = game_sampler_index(gpu, sampler);
+            for (const auto& [reg, sampler] : g.ps_heap_samplers) item.ps_heap_samplers[reg] = game_sampler_index(gpu, sampler);
         }
         const auto& ps_kinds = ps_reflection->kinds;
         const auto& vs_kinds = vs_reflection->kinds;
@@ -2659,7 +2685,7 @@ void StaticMeshScene::add_mesh_parts(Gpu& gpu, PreparedMesh&& mesh, const std::v
         ProfileScope profile_root("add.root_signature");
         const uint64_t root_key = g.info.technique.value | (uint64_t(mesh.dynamic) << 32) | (uint64_t(item.object_reflection) << 33);
         auto& root = shared_roots[root_key];
-        if (!root) root = make_gbuffer_root_signature(dev, mesh.dynamic, g.vs_samplers, g.ps_samplers, item.object_reflection);
+        if (!root) root = make_gbuffer_root_signature(dev, mesh.dynamic, g.vs_samplers, g.ps_samplers, item.object_reflection, direct);
         item.root_sig = root;
         profile_root.stop();
         ProfileScope profile_validate("add.validate_table");
@@ -2676,7 +2702,7 @@ void StaticMeshScene::add_mesh_parts(Gpu& gpu, PreparedMesh&& mesh, const std::v
         for (auto [stage, sources, registers] : {std::tuple{ShaderStage::Vertex, &item.vs_sources, &item.vs_cbvs},
                                                std::tuple{ShaderStage::Pixel, &item.ps_sources, &item.ps_cbvs}}) {
             for (const auto reg : *registers) {
-                if (reg == 0 || item.own_regs.contains({stage, reg})) continue;
+                if (reg == 0 || item.own_regs.contains({stage, reg}) || (item.heap_chunk && stage == ShaderStage::Vertex && reg == 1)) continue;
                 const auto source = sources->cbuffer_scopes.find(reg);
                 if (source == sources->cbuffer_scopes.end() || !item.scopes ||
                     std::none_of(item.scopes->begin(), item.scopes->end(), [&](const Scope& scope) { return scope.tag == source->second; }))
@@ -3026,6 +3052,7 @@ void StaticMeshScene::add_mesh_parts(Gpu& gpu, PreparedMesh&& mesh, const std::v
         }
         if (transparent && cull != UINT32_MAX) cull_groups_[cull].has_transparency = true;
         items_.push_back(std::move(item));
+        direct_materials_ |= direct;
         upload_guard.committed = true;
         if (pso_future.valid()) pending_pipelines_.push_back({items_.size() - 1, false, pso_future});
         if (shadow_future.valid()) pending_pipelines_.push_back({items_.size() - 1, true, shadow_future});
@@ -3194,18 +3221,20 @@ void StaticMeshScene::update_materials(Gpu& gpu, uint32_t w, uint32_t h, const V
         if (!global_base_.empty()) ext.channels = global_base_;
     }
     ext.world_channels = global_overrides_;
+    const uint8_t rain_extern = direct_materials_ ? 79 : 80;
+    const uint8_t pattern_extern = direct_materials_ ? 96 : 97;
     if (rain_ && rain_->valid) {
-        ext.set_texture(80, 0x00, rain_->mask.Get(), DXGI_FORMAT_R32_FLOAT);
-        ext.set(80, 0x10, rain_->scale);
-        ext.set(80, 0x20, rain_->offset);
-        ext.note_estimate("extern 80 overhead visibility (rain occlusion)",
+        ext.set_texture(rain_extern, 0x00, rain_->mask.Get(), DXGI_FORMAT_R32_FLOAT);
+        ext.set(rain_extern, 0x10, rain_->scale);
+        ext.set(rain_extern, 0x20, rain_->offset);
+        ext.note_estimate("overhead visibility (rain occlusion)",
                           "nim draws the scene's depth from straight above (engine pass not decoded)");
     }
     // A single model has no map around it: no atmosphere, no overhead visibility map.
-    for (uint8_t id : {ext::Atmosphere, uint8_t(80), uint8_t(81), uint8_t(82)})
+    for (uint8_t id : {ext::Atmosphere, rain_extern, uint8_t(rain_extern + 1), uint8_t(rain_extern + 2)})
         if (!ext.zero_policy(id)) ext.zero_when_missing(id, "world state from a map (not loaded): zero");
-    // PatternBlending (97): an engine-produced pattern texture whose producer is not decoded.
-    if (!ext.zero_policy(97)) ext.zero_when_missing(97, "pattern-blending engine input (producer not decoded): zero");
+    // PatternBlending: an engine-produced pattern texture whose producer is not decoded.
+    if (!ext.zero_policy(pattern_extern)) ext.zero_when_missing(pattern_extern, "pattern-blending engine input (producer not decoded): zero");
     if (!frame_inputs)
         ext.set(ext::Deferred, 0x00, float4{0, 1.0f / vm.vp_rel.c[3][2], 0, 0});
     if (dynamic_parts_ && !ext.zero_policy(ext::RigidModel))
@@ -3238,7 +3267,7 @@ void StaticMeshScene::update_materials(Gpu& gpu, uint32_t w, uint32_t h, const V
             for (auto [stage, sources, required] : {std::tuple{ShaderStage::Vertex, &it.vs_sources, &it.vs_cbvs},
                                                     std::tuple{ShaderStage::Pixel, &it.ps_sources, &it.ps_cbvs}})
                 for (const auto reg : *required) {
-                    if (reg == 0 || it.own_regs.contains({stage, reg})) continue;
+                    if (reg == 0 || it.own_regs.contains({stage, reg}) || (it.heap_chunk && stage == ShaderStage::Vertex && reg == 1)) continue;
                     const auto source = sources->cbuffer_scopes.find(reg);
                     if (source == sources->cbuffer_scopes.end())
                         throw std::runtime_error(std::format("{}: no original shared scope b{}", it.technique.str(), reg));
@@ -3279,7 +3308,7 @@ void StaticMeshScene::update_materials(Gpu& gpu, uint32_t w, uint32_t h, const V
             const auto& core = scope->stages[size_t(scope_stage(stage))];
             const auto disassembly = disassemble_tfx(core.bytecode);
             const bool writes = disassembly.find("pop_output") != std::string::npos;
-            if (!writes && std::all_of(core.cbuffer_init.begin(), core.cbuffer_init.end(), [](const float4& value) { return value == float4{}; })) {
+            if (!writes && core.heap_writes.empty() && std::all_of(core.cbuffer_init.begin(), core.cbuffer_init.end(), [](const float4& value) { return value == float4{}; })) {
                 if (!ext.has_scope_constants(stage, reg))
                     throw std::runtime_error(std::format("Missing engine-produced scope \"{}\" (b{})", scope->name, reg));
                 constants = ext.scope_constants(stage, reg);
@@ -3291,6 +3320,17 @@ void StaticMeshScene::update_materials(Gpu& gpu, uint32_t w, uint32_t h, const V
                     throw std::runtime_error(std::format("scope \"{}\" (b{}): {}", scope->name, reg, ex.what()));
                 }
             }
+        }
+        for (const auto& write : scope->stages[size_t(scope_stage(stage))].heap_writes) {
+            if (!write.external) throw std::runtime_error("Authored direct shared scope resource is unresolved");
+            const auto offset = uint32_t(write.offset) * 8;
+            const auto view = ext.texture(write.extern_id, offset);
+            if (!view.resource && !ext.estimate_null_texture(write.extern_id, offset))
+                throw std::runtime_error(std::format("Missing direct scope {} extern {} +{:X}", scope->name, write.extern_id, offset));
+            const bool uav = write.kind == TfxHeapKind::Uav;
+            const auto descriptor = game_resource_index(gpu, view, game_heap_kind(view, write.view_type, uav), uav);
+            if (write.reg >= constants.size()) constants.resize(size_t(write.reg) + 1);
+            constants[write.reg][0] = std::bit_cast<float>(descriptor);
         }
         const auto upload = gpu.dynamic(constants.size() * sizeof(float4));
         std::memcpy(upload.cpu, constants.data(), constants.size() * sizeof(float4));
@@ -3314,7 +3354,8 @@ void StaticMeshScene::update_materials(Gpu& gpu, uint32_t w, uint32_t h, const V
     // A single entity preview writes per-model externs and replaces the evaluated address per
     // placement: evaluated in place, in order, on this thread. A map's items are walked on the
     // worker pool in fixed chunks whose results are merged in item order.
-    const bool deferred_evaluation = !assembled_ && !dynamic_ && !projected;
+    const bool deferred_evaluation = !assembled_ && !dynamic_ && !projected && !direct_materials_;
+    std::unordered_map<uint32_t, D3D12_GPU_VIRTUAL_ADDRESS> heap_models;
     using Chunk = MaterialScratch::Chunk;  // requests: (item, vs, key, origin)
     auto& chunks = material_scratch_->chunks;
     // Shared tables are claimed by the first item that reaches them in this call.
@@ -3371,6 +3412,23 @@ void StaticMeshScene::update_materials(Gpu& gpu, uint32_t w, uint32_t h, const V
         if (!vs) bind_atlases(env, it);
         return env;
     };
+    auto bind_heap_writes = [&](const Item& it, const TechniqueStage& material, std::vector<float4>& cb, bool vs) {
+        for (const auto& write : material.heap_writes) {
+            uint32_t descriptor;
+            if (write.kind == TfxHeapKind::Sampler) descriptor = (vs ? it.vs_heap_samplers : it.ps_heap_samplers).at(write.reg);
+            else {
+                ExternStore::Tex view;
+                if (write.external) view = ext.texture(write.extern_id, uint32_t(write.offset) * 8);
+                else view.resource = (vs ? it.vs_heap_textures : it.ps_heap_textures).at(write.index).Get();
+                if (!view.resource && !ext.estimate_null_texture(write.extern_id, uint32_t(write.offset) * 8))
+                    throw std::runtime_error(std::format("Missing direct material extern {} +{:X}", write.extern_id, write.offset * 8));
+                const bool uav = write.kind == TfxHeapKind::Uav;
+                descriptor = game_resource_index(gpu, view, game_heap_kind(view, write.view_type, uav), uav);
+            }
+            if (write.reg >= cb.size()) cb.resize(size_t(write.reg) + 1);
+            cb[write.reg][0] = std::bit_cast<float>(descriptor);
+        }
+    };
     // The object's position is per placement: one set of constants for each (on this thread).
     auto placement_constants = [&](size_t index, const ChannelContext& model_cc) {
         auto& it = items_[index];
@@ -3382,6 +3440,7 @@ void StaticMeshScene::update_materials(Gpu& gpu, uint32_t w, uint32_t h, const V
             ChannelContext pc = model_cc;
             pc.world_position = &position;
             evaluate_tfx(material.bytecode, material.constants, material.cbuffer_init, cb, material_env(it, pc, vs), false);
+            bind_heap_writes(it, material, cb, vs);
             const auto a = gpu.dynamic(cb.size() * sizeof(float4));
             std::memcpy(a.cpu, cb.data(), cb.size() * sizeof(float4));
             return a.gpu;
@@ -3421,8 +3480,21 @@ void StaticMeshScene::update_materials(Gpu& gpu, uint32_t w, uint32_t h, const V
         it.scope_addresses.resize(it.scope_slots.size());
         for (size_t k = 0; k < it.scope_slots.size(); ++k)
             it.scope_addresses[k] = {it.scope_slots[k].first, shared_scope(it.scope_slots[k].second)};
+        if (it.heap_chunk) {
+            auto [model, fresh] = heap_models.try_emplace(it.buffers, 0);
+            if (fresh) {
+                const ExternStore::Tex view{set.t2.resource.Get(), DXGI_FORMAT_UNKNOWN, 0, UINT(set.t2.size / 4), set.t2.offset / 4};
+                const auto index = game_resource_index(gpu, view, BindingKind::RawBuffer);
+                std::array<float4, 16> model_cb{};
+                model_cb[14][0] = std::bit_cast<float>(index);
+                const auto upload = gpu.dynamic(sizeof(model_cb));
+                std::memcpy(upload.cpu, model_cb.data(), sizeof(model_cb));
+                model->second = upload.gpu;
+            }
+            it.heap_model_address = model->second;
+        }
         auto evaluate = [&](const TechniqueStage& material, std::vector<float4>& cb, const GpuBuffer& fixed, bool vs) {
-            if (!(vs ? it.vs_live : it.ps_live)) return fixed.gpu;
+            if (!(vs ? it.vs_live : it.ps_live) && material.heap_writes.empty()) return fixed.gpu;
             const bool model_inputs = assembled_ || (set.model_channels && !set.model_channels->empty());
             // An actor with its own object state evaluates apart from the other copies of its model.
             const uint64_t object = projected ? (uint64_t(1) << 29) | index
@@ -3440,6 +3512,7 @@ void StaticMeshScene::update_materials(Gpu& gpu, uint32_t w, uint32_t h, const V
             ChannelContext ec = channels_for(set);
             if ((vs ? it.vs_reads_position : it.ps_reads_position) > 0 && (dynamic_ || set.dynamic)) ec.world_position = &origin;
             evaluate_tfx(material.bytecode, material.constants, material.cbuffer_init, cb, material_env(it, ec, vs), false);
+            bind_heap_writes(it, material, cb, vs);
             const auto a = gpu.dynamic(cb.size() * sizeof(float4));
             std::memcpy(a.cpu, cb.data(), cb.size() * sizeof(float4));
             material_addresses_.emplace(key, a.gpu);
@@ -3596,11 +3669,11 @@ void StaticMeshScene::draw_items(Gpu& gpu, ID3D12GraphicsCommandList* cl, uint8_
     srv_frame_ = frame_table_copy(gpu);
     const D3D12_VIEWPORT vp{0, 0, float(w), float(h), 0, 1};
     const D3D12_RECT sc{0, 0, LONG(w), LONG(h)};
-    ID3D12DescriptorHeap* heaps[] = {gpu.srv().heap()};
+    ID3D12DescriptorHeap* heaps[] = {gpu.srv().heap(), gpu.sampler_heap()};
     resolve_pipelines();
     cl->RSSetViewports(1, &vp);
     cl->RSSetScissorRects(1, &sc);
-    cl->SetDescriptorHeaps(1, heaps);
+    cl->SetDescriptorHeaps(UINT(std::size(heaps)), heaps);
     struct ReflectionBinding {
         uint32_t srv;
         D3D12_GPU_VIRTUAL_ADDRESS constants;
@@ -3646,6 +3719,7 @@ void StaticMeshScene::draw_items(Gpu& gpu, ID3D12GraphicsCommandList* cl, uint8_
         for (const auto& [param, address] : it.scope_addresses)
             set_cbv(param, reflection && param == advanced ? reflection->constants : address);
         for (const auto& [param, buffer] : it.own_cbvs) set_cbv(param, buffer.gpu);
+        if (it.heap_chunk) set_cbv(scope_root_parameter(ShaderStage::Vertex, 1), it.heap_model_address);
         const uint32_t first = it.srv_first + (srv_frame_ % it.srv_copies) * kItemSrvs;
         if (state.table != first) {
             state.table = first;
@@ -3843,7 +3917,7 @@ void StaticMeshScene::draw_items(Gpu& gpu, ID3D12GraphicsCommandList* cl, uint8_
         std::array<const char*, kDrawBundles> bundle_errors{};
         auto fill_bundle = [&](size_t i) {
             auto* commands = bundles[i]->list.Get();
-            commands->SetDescriptorHeaps(1, heaps);
+            commands->SetDescriptorHeaps(UINT(std::size(heaps)), heaps);
             record(commands, opaque.subspan(i * chunk, i + 1 == bundles.size() ? opaque.size() - i * chunk : chunk), false);
             bundle_errors[i] = FAILED(commands->Close()) ? "close draw bundle" : nullptr;
         };

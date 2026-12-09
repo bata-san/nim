@@ -3,6 +3,7 @@
 #include "nim/core/tag_hash.hpp"
 
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -41,6 +42,7 @@ public:
     std::vector<uint8_t> read(TagHash h);
     std::vector<uint8_t> read_range(TagHash h, uint64_t offset, size_t size);
     std::optional<TagHash> resolve64(uint64_t hash64);
+    bool direct_shader_resources(const std::function<bool()>& detect);
 
     // Builds the global hash64 table by opening every package (header + tables only).
     void build_hash64_index();
@@ -61,7 +63,8 @@ private:
         // Populated by the install scan, then read by all forks.
         std::vector<PackageInfo> infos;
         std::unordered_map<uint16_t, std::vector<size_t>> by_id;
-        std::once_flag hash64_once;
+        std::once_flag hash64_once, direct_shader_once;
+        bool direct_shader_resources = false;
         std::shared_ptr<const Hash64Index> hash64;
         // Fixed after the install scan; each package can be opened independently.
         std::vector<std::unique_ptr<OpenSlot>> slots;

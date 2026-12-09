@@ -183,13 +183,21 @@ Mat read_mat(const TagReader& r, size_t o) {
     return m;
 }
 // SLight / SShadowingLight share the layout up to +0xBC; `technique` is the lighting-apply offset.
-MapLight read_light(const TagReader& r, size_t o, size_t technique, const Mat& node, TagHash source, bool shadowing) {
+MapLight read_light(const TagReader& r, size_t o, const Mat& node, TagHash source, bool shadowing, bool direct) {
     MapLight l;
     l.source = source;
     l.shadowing = shadowing;
     l.node = node;
-    l.light_space = read_mat(r, o + 0x60);
-    for (size_t i = 0; i < l.params.size(); ++i) l.params[i] = r.f32_at(o + i * 4);
+    const size_t technique = (shadowing ? 0xD4 : 0xC4) + (direct ? 0x30 : 0);
+    l.light_space = read_mat(r, o + (direct ? 0x90 : 0x60));
+    for (size_t i = 0; i < l.params.size(); ++i) {
+        const size_t shift = !direct || i < 16 ? 0 : i < 20 ? 0x20 : 0x30;
+        l.params[i] = r.f32_at(o + i * 4 + shift);
+    }
+    if (direct) {
+        for (size_t i = 0; i < 8; ++i) l.extra_clipping[i / 4][i % 4] = r.f32_at(o + 0x40 + i * 4);
+        for (size_t i = 0; i < 4; ++i) l.extra_clipping[2][i] = r.f32_at(o + 0x70 + i * 4);
+    }
     l.technique = r.tag_at(o + technique);
     l.volumetrics = r.tag_at(o + technique + (shadowing ? 8 : 4));
     if (shadowing) {
@@ -197,8 +205,9 @@ MapLight read_light(const TagReader& r, size_t o, size_t technique, const Mat& n
         l.shadow_volumetrics = r.tag_at(o + technique + 12);
         // +0xFC: (light fade start, end, shaft fade start, end) in metres from the camera, e.g.
         // Outpost 80AF301F (130, 160, 100, 155); (0, 0) where it never fades.
-        if (r.size() >= o + 0x10C)
-            for (size_t i = 0; i < 4; ++i) l.fade_distances[i] = r.f32_at(o + 0xFC + i * 4);
+        const size_t fade = technique + 0x28;
+        if (r.size() >= o + fade + 0x10)
+            for (size_t i = 0; i < 4; ++i) l.fade_distances[i] = r.f32_at(o + fade + i * 4);
     }
     // Bounds: the unit cube's corners through light space (projective) and the node transform.
     const Mat to_world = mat_mul(node, l.light_space);
@@ -222,6 +231,8 @@ MapLight read_light(const TagReader& r, size_t o, size_t technique, const Mat& n
 
 std::vector<MapLight> load_map_lights(PackageManager& pm, const MapLayout& map) {
     std::vector<MapLight> out;
+    const bool direct = uses_direct_tfx(pm);
+    const size_t light_stride = direct ? 0x130 : 0x100;
     std::set<uint32_t> collections;
     for (TagHash t : map.node_tables) {
         std::vector<uint8_t> data;
@@ -248,14 +259,14 @@ std::vector<MapLight> load_map_lights(PackageManager& pm, const MapLayout& map) 
                     if (pe && pe->reference == kClassShadowingLight) {
                         auto bytes = pm.read(payload);
                         TagReader lr(bytes);
-                        out.push_back(read_light(lr, 0, 0xD4, node, payload, true));
+                        out.push_back(read_light(lr, 0, node, payload, true, direct));
                     } else if (pe && pe->reference == kClassLightCollection && collections.insert(payload.value).second) {
                         auto bytes = pm.read(payload);
                         TagReader lr(bytes);
                         const auto lights = lr.vec_at(0x30), transforms = lr.vec_at(0x40);
                         for (uint64_t k = 0; k < lights.count && k < transforms.count; ++k)
-                            out.push_back(read_light(lr, lights.data + size_t(k) * 0x100, 0xC4,
-                                                     mat_mul(node, read_quat_transform(lr, transforms.data + size_t(k) * 0x20)), payload, false));
+                            out.push_back(read_light(lr, lights.data + size_t(k) * light_stride,
+                                                     mat_mul(node, read_quat_transform(lr, transforms.data + size_t(k) * 0x20)), payload, false, direct));
                     }
                 } catch (...) {
                     // A light whose data cannot be read is left out.
@@ -285,6 +296,8 @@ std::vector<const MapLight*> map_light_region(const std::vector<MapLight>& light
 
 std::vector<MapCubemap> load_map_cubemaps(PackageManager& pm, const MapLayout& map) {
     std::vector<MapCubemap> out;
+    const bool direct = uses_direct_tfx(pm);
+    const size_t record_size = direct ? 0x1E0 : 0x1D0;
     // Preserve distinct authored records even when they share a transform/specular cube.
     // Hashes must never pass through float (near 0x80xxxxxx it loses their low bits).
     std::set<std::vector<uint8_t>> seen;
@@ -298,7 +311,7 @@ std::vector<MapCubemap> load_map_cubemaps(PackageManager& pm, const MapLayout& m
             size_t p = e + 0x78 + size_t(r.u64_at(e + 0x78));
             for (int guard = 0; p != e + 0x78 && p >= 4 && p + 0x18 <= data.size() && guard < 64; ++guard) {
                 const size_t c = p + 0x10;  // the component's payload
-                if (r.u32_at(p - 4) == kClassCubemapComponent && c + 0x1D0 <= data.size()) {
+                if (r.u32_at(p - 4) == kClassCubemapComponent && c + record_size <= data.size()) {
                     MapCubemap m;
                     for (int a = 0; a < 3; ++a) {
                         m.extents[size_t(a)] = std::fabs(r.f32_at(c + 0x10 + size_t(a) * 4));
@@ -324,11 +337,11 @@ std::vector<MapCubemap> load_map_cubemaps(PackageManager& pm, const MapLayout& m
                     }
                     m.fade_start = r.f32_at(c + 0x3C);
                     m.fade_end = r.f32_at(c + 0x40);
-                    m.specular = r.tag_at(c + 0x1B8);
-                    m.alpha = r.tag_at(c + 0x1BC);
-                    m.diffuse = r.tag_at(c + 0x1C0);
-                    m.shape_vertices = r.tag_at(c + 0x1C4);
-                    m.shape_records = r.tag_at(c + 0x1B4);
+                    m.specular = r.tag_at(c + (direct ? 0x1C0 : 0x1B8));
+                    m.alpha = r.tag_at(c + (direct ? 0x1C4 : 0x1BC));
+                    m.diffuse = r.tag_at(c + (direct ? 0x1C8 : 0x1C0));
+                    m.shape_vertices = r.tag_at(c + (direct ? 0x1CC : 0x1C4));
+                    m.shape_records = r.tag_at(c + (direct ? 0x1BC : 0x1B4));
                     // World bounds: the eight corners of the unit cube through local_to_world.
                     m.lo = {1e30f, 1e30f, 1e30f};
                     m.hi = {-1e30f, -1e30f, -1e30f};
@@ -354,7 +367,7 @@ std::vector<MapCubemap> load_map_cubemaps(PackageManager& pm, const MapLayout& m
                             m.hi[a] = std::max(m.hi[a], world);
                         }
                     }
-                    std::vector<uint8_t> key(data.begin() + c + 0x10, data.begin() + c + 0x1D0);
+                    std::vector<uint8_t> key(data.begin() + c + 0x10, data.begin() + c + record_size);
                     if (!m.specular.is_none() && seen.insert(std::move(key)).second) out.push_back(m);
                 }
                 const uint64_t next = r.u64_at(p);
@@ -408,7 +421,14 @@ void read_channel_expressions(PackageManager& pm, TagHash entity, std::set<uint3
             const auto bc = r.vec_at(p + 0x30);
             const auto k = r.vec_at(p + 0x40);
             if (bc.data + bc.count > cd.size() || k.data + k.count * 16 > cd.size()) continue;
-            x.bytecode.assign(cd.begin() + ptrdiff_t(bc.data), cd.begin() + ptrdiff_t(bc.data + bc.count));
+            const auto program = std::span(cd).subspan(bc.data, size_t(bc.count));
+            if (uses_direct_tfx(pm)) {
+                try {
+                    x.bytecode = decode_heap_tfx(program, true).values;
+                } catch (...) {
+                    x.bytecode.assign(program.begin(), program.end());
+                }
+            } else x.bytecode.assign(program.begin(), program.end());
             for (uint64_t i = 0; i < k.count; ++i)
                 x.constants.push_back({r.f32_at(k.data + i * 16), r.f32_at(k.data + i * 16 + 4),
                                        r.f32_at(k.data + i * 16 + 8), r.f32_at(k.data + i * 16 + 12)});
@@ -2238,6 +2258,8 @@ std::vector<MapLight> load_map_fx_lights(PackageManager& pm, const MapLayout& ma
         bool named = false;
     };
     std::vector<MapLight> out;
+    const bool direct = uses_direct_tfx(pm);
+    const size_t light_stride = direct ? 0x130 : 0x100;
     size_t named = 0;
     std::unordered_map<uint32_t, std::vector<EntityLight>> entity_lights;
     std::unordered_map<uint32_t, std::vector<uint8_t>> light_bytes;
@@ -2322,15 +2344,15 @@ std::vector<MapLight> load_map_fx_lights(PackageManager& pm, const MapLayout& ma
                     TagReader lr(bytes);
                     const Entry* le = pm.entry(el.tag);
                     if (le->reference == kClassShadowingLight) {
-                        out.push_back(read_light(lr, 0, 0xD4, node, el.tag, true));
+                        out.push_back(read_light(lr, 0, node, el.tag, true, direct));
                         fill_fx_light_record(out.back());
                         out.back().event = event;
                         named += el.named;
                     } else {
                         const auto lights = lr.vec_at(0x30), transforms = lr.vec_at(0x40);
                         for (uint64_t i = 0; i < lights.count && i < transforms.count; ++i) {
-                            out.push_back(read_light(lr, lights.data + size_t(i) * 0x100, 0xC4,
-                                                     mat_mul(node, read_quat_transform(lr, transforms.data + size_t(i) * 0x20)), el.tag, false));
+                            out.push_back(read_light(lr, lights.data + size_t(i) * light_stride,
+                                                     mat_mul(node, read_quat_transform(lr, transforms.data + size_t(i) * 0x20)), el.tag, false, direct));
                             fill_fx_light_record(out.back());
                             out.back().event = event;
                             named += el.named;

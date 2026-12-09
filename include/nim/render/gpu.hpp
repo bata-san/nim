@@ -23,7 +23,7 @@ void check_hr(HRESULT hr, const char* what);  // throws std::runtime_error on fa
 // (scenes, the lighting pass, the UI) shares this heap, since only one can be bound at a time.
 class DescriptorAllocator {
 public:
-    void init(ID3D12Device* device, uint32_t count);
+    void init(ID3D12Device* device, uint32_t count, D3D12_DESCRIPTOR_HEAP_TYPE type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
     uint32_t alloc(uint32_t n);  // throws when the heap is exhausted
     void free(uint32_t first, uint32_t n);
     D3D12_CPU_DESCRIPTOR_HANDLE cpu(uint32_t i) const { return {cpu_.ptr + size_t(i) * inc_}; }
@@ -83,6 +83,8 @@ public:
     uint64_t vram_usage() const;   // bytes of local video memory this process uses
     uint64_t vram_budget() const;
     DescriptorAllocator& srv() { return srv_; }
+    ID3D12DescriptorHeap* sampler_heap() const { return samplers_.heap(); }
+    uint32_t sampler(const D3D12_SAMPLER_DESC& desc);
 
     // Command list for uploads and headless work; flush() submits it and waits for the GPU.
     ID3D12GraphicsCommandList* immediate() { return list_.Get(); }
@@ -180,7 +182,8 @@ private:
     std::deque<InFlight> in_flight_;
     void reclaim();
     static constexpr size_t kStagingChunk = 32 << 20;
-    DescriptorAllocator srv_;
+    DescriptorAllocator srv_, samplers_;
+    std::vector<std::pair<D3D12_SAMPLER_DESC, uint32_t>> sampler_descriptors_;
     ComPtr<ID3D12Resource> dynamic_;
     uint8_t* dynamic_cpu_ = nullptr;
     size_t dynamic_offset_ = 0, dynamic_end_ = 0;

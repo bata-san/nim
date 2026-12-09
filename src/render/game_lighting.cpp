@@ -261,6 +261,53 @@ void write_game_srv(ID3D12Device* device, const ExternStore::Tex& view, BindingK
     write_srv(device, view.resource, view.format, kind, handle, view.stride, view.elements, view.first_element);
 }
 
+uint32_t game_sampler_index(Gpu& gpu, const SamplerDesc& sampler) {
+    D3D12_SAMPLER_DESC desc{};
+    desc.Filter = D3D12_FILTER(sampler.filter);
+    desc.AddressU = D3D12_TEXTURE_ADDRESS_MODE(sampler.address_u);
+    desc.AddressV = D3D12_TEXTURE_ADDRESS_MODE(sampler.address_v);
+    desc.AddressW = D3D12_TEXTURE_ADDRESS_MODE(sampler.address_w);
+    desc.MipLODBias = sampler.mip_lod_bias;
+    desc.MaxAnisotropy = sampler.max_anisotropy;
+    desc.ComparisonFunc = D3D12_COMPARISON_FUNC(sampler.comparison_func);
+    std::ranges::copy(sampler.border_color, desc.BorderColor);
+    desc.MinLOD = sampler.min_lod;
+    desc.MaxLOD = sampler.max_lod;
+    return gpu.sampler(desc);
+}
+
+BindingKind game_heap_kind(const ExternStore::Tex& view, uint8_t type, bool uav) {
+    if (!view.resource) return type == 2 ? BindingKind::Texture3D : type == 3 ? BindingKind::TextureCube : BindingKind::Texture2D;
+    const auto desc = view.resource->GetDesc();
+    switch (desc.Dimension) {
+    case D3D12_RESOURCE_DIMENSION_BUFFER:
+        if (view.stride) return BindingKind::StructuredBuffer;
+        if (view.format != DXGI_FORMAT_UNKNOWN) return BindingKind::TypedBuffer;
+        return BindingKind::RawBuffer;
+    case D3D12_RESOURCE_DIMENSION_TEXTURE1D:
+        return desc.DepthOrArraySize > 1 ? BindingKind::Texture1DArray : BindingKind::Texture1D;
+    case D3D12_RESOURCE_DIMENSION_TEXTURE2D:
+        if (desc.DepthOrArraySize == 1) return BindingKind::Texture2D;
+        if (!uav && type == 3) return desc.DepthOrArraySize == 6 ? BindingKind::TextureCube : BindingKind::TextureCubeArray;
+        return BindingKind::Texture2DArray;
+    case D3D12_RESOURCE_DIMENSION_TEXTURE3D: return BindingKind::Texture3D;
+    default: throw std::runtime_error("Unknown direct resource dimension");
+    }
+}
+
+uint32_t game_resource_index(Gpu& gpu, const ExternStore::Tex& view, BindingKind kind, bool uav) {
+    std::vector<uint64_t> key{UINT64_MAX, reinterpret_cast<uintptr_t>(view.resource), uint64_t(kind),
+                              uint64_t(view.format), view.stride, view.elements, view.first_element, view.mip, uav};
+    if (auto cached = gpu.find_transient_table(key)) return *cached;
+    const uint32_t index = gpu.transient_descriptors(1);
+    const auto handle = gpu.srv().cpu(index);
+    if (uav) write_uav(gpu.device(), view, kind, handle);
+    else if (view.resource) write_game_srv(gpu.device(), view, kind, handle);
+    else write_null_srv(gpu.device(), kind, handle);
+    gpu.cache_transient_table(std::move(key), index, std::span(&view.resource, 1));
+    return index;
+}
+
 // ---- ExternStore ------------------------------------------------------------------------------
 ExternStore::ExternStore() : data_(size_t(kBlockSize) * kBlocks, 0), present_(data_.size(), 0) {}
 
@@ -539,8 +586,7 @@ void GamePipeline::load(PackageManager& pm, Gpu& gpu, TagHash technique, std::sp
         if (tag.is_none()) throw std::runtime_error(std::format("{}: missing game shader stage {}", technique.str(), unsigned(which)));
         auto& code = which == ShaderStage::Vertex ? vs_code : which == ShaderStage::Compute ? cs_code : ps_code;
         code = load_shader_bytecode(pm, tag);
-        if (shader_uses_direct_heap(code))
-            throw std::runtime_error(std::format("Game shader {} requires direct descriptor heap indexing", tag.str()));
+
     }
     for (const ShaderStage which : active_stages) {
         const auto& ts = t.stage(which);
@@ -616,11 +662,22 @@ void GamePipeline::load(PackageManager& pm, Gpu& gpu, TagHash technique, std::sp
         }
         for (const auto& [slot, tag] : st.sources.textures)
             st.static_textures[slot] = gpu.texture(load_texture(pm, tag));
+        for (const auto& write : ts.heap_writes) {
+            if (write.external) continue;
+            const auto tag = ts.heap_resources.at(write.index);
+            if (tag.is_none()) throw std::runtime_error(std::format("{}: unresolved heap resource {}", ts.shader.str(), write.index));
+            if (write.kind == TfxHeapKind::Sampler)
+                st.heap_samplers.emplace(write.reg, game_sampler_index(gpu, load_sampler(pm, tag)));
+            else
+                st.heap_textures.emplace(write.reg, gpu.texture(load_texture(pm, tag), write.view_type == 2));
+        }
         stages_.push_back(std::move(st));
     }
 
     D3D12_ROOT_SIGNATURE_DESC rsd{UINT(params.size()), params.data(), UINT(samplers.size()), samplers.data(),
                                   opt.volume || opt.instance_float4s ? D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT : D3D12_ROOT_SIGNATURE_FLAG_NONE};
+    if (std::ranges::any_of(stages_, [](const Stage& s) { return s.tfx.direct; }))
+        rsd.Flags |= D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED | D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED;
     root_sig_ = serialize(dev, rsd, "game pipeline root signature");
 
     if (compute_) {
@@ -835,13 +892,13 @@ void GamePipeline::execute(Gpu& gpu, ID3D12GraphicsCommandList* cl, const Extern
     const bool reuse_views = batch && batch->pipeline == this && geometry->stable_views;
     auto* stable_tables = batch && geometry->stable_views && !reuse_views ? &batch->stable_tables[this] : nullptr;
     if (!batch || batch->pipeline != this) {
+        if (!batch || !batch->pipeline) {
+            ID3D12DescriptorHeap* heaps[] = {gpu.srv().heap(), gpu.sampler_heap()};
+            cl->SetDescriptorHeaps(2, heaps);
+        }
         if (compute_) cl->SetComputeRootSignature(root_sig_.Get());
         else cl->SetGraphicsRootSignature(root_sig_.Get());
         cl->SetPipelineState(pso_.Get());
-        if (!batch || !batch->pipeline) {
-            ID3D12DescriptorHeap* heaps[] = {gpu.srv().heap()};
-            cl->SetDescriptorHeaps(1, heaps);
-        }
         if (batch) {
             batch->pipeline = this;
             batch->root_bindings.fill(UINT64_MAX);
@@ -891,15 +948,39 @@ void GamePipeline::execute(Gpu& gpu, ID3D12GraphicsCommandList* cl, const Extern
             // The authored resource bindings were decoded at pipeline creation.
             if (!tfx.bytecode.empty()) {
                 if (!env) env = ext.environment();
-                run_tfx(tfx.bytecode, tfx.constants, cb, *env, nullptr, false);
+                try {
+                    run_tfx(tfx.bytecode, tfx.constants, cb, *env, nullptr, false);
+                } catch (const std::exception& ex) {
+                    throw std::runtime_error(std::format("Technique {}: {}", tag_.str(), ex.what()));
+                }
             }
         }
         const auto& cb = ahead ? (*geometry->constants)[stage_index] : st.constants;
+        std::vector<float4> direct_cb;
+        if (!tfx.heap_writes.empty()) {
+            direct_cb = cb;
+            for (const auto& binding : tfx.heap_writes) {
+                uint32_t index = 0;
+                if (binding.kind == TfxHeapKind::Sampler) index = st.heap_samplers.at(binding.reg);
+                else {
+                    ExternStore::Tex view;
+                    if (binding.external) view = ext.texture(binding.extern_id, uint32_t(binding.offset) * 8);
+                    else view.resource = st.heap_textures.at(binding.reg).Get();
+                    if (!view.resource && !ext.estimate_null_texture(binding.extern_id, uint32_t(binding.offset) * 8))
+                        throw std::runtime_error(std::format("{}: missing direct resource extern {} +{:X}", tfx.shader.str(), binding.extern_id, binding.offset * 8));
+                    const bool uav = binding.kind == TfxHeapKind::Uav;
+                    index = game_resource_index(gpu, view, game_heap_kind(view, binding.view_type, uav), uav);
+                }
+                if (binding.reg >= direct_cb.size()) direct_cb.resize(size_t(binding.reg) + 1);
+                direct_cb[binding.reg][0] = std::bit_cast<float>(index);
+            }
+        }
+        const auto& values = direct_cb.empty() ? cb : direct_cb;
         D3D12_GPU_VIRTUAL_ADDRESS own_cb = 0;
         for (auto [reg, param] : st.cbvs) {
             if (int32_t(reg) == tfx.cbuffer_slot && !own_cb) {
-                const auto a = gpu.dynamic(cb.size() * sizeof(float4));
-                std::memcpy(a.cpu, cb.data(), cb.size() * sizeof(float4));
+                const auto a = gpu.dynamic(values.size() * sizeof(float4));
+                std::memcpy(a.cpu, values.data(), values.size() * sizeof(float4));
                 own_cb = a.gpu;
             }
             const auto va = int32_t(reg) == tfx.cbuffer_slot ? own_cb : scopes ? scopes(st.which, reg) : 0;
@@ -1368,6 +1449,7 @@ void GameLighting::release(Gpu& gpu) {
 
 void GameLighting::init(PackageManager& pm, Gpu& gpu) {
     globals_ = load_render_globals(pm);
+    direct_resources_ = uses_direct_tfx(pm);
     const auto registry = load_world_channel_registry(pm);
     if (const auto it = registry.slots.find(kWorldDayNightState); it != registry.slots.end())
         day_night_slot_ = int(it->second);
@@ -1578,7 +1660,7 @@ void GameLighting::resize(Gpu& gpu, uint32_t w, uint32_t h, uint32_t out_w, uint
     clear_owned(ext::Deferred, 0xC0, light_diffuse_.Get());
     clear_owned(ext::Deferred, 0xC8, light_specular_.Get());
     clear_owned(ext::Deferred, 0xD0, env_.Get());
-    clear_owned(0x5D, 0x00, material_ao_.Get());
+    clear_owned(direct_resources_ ? 0x5C : 0x5D, 0x00, material_ao_.Get());
     clear_owned(ext::Transparent, 0x48, vol_blurred_[0].Get());
     clear_owned(ext::Transparent, 0x50, vol_intensity_.Get());
     for (uint32_t bank = 0; bank < shaft_density_.size(); ++bank)
@@ -1880,7 +1962,7 @@ void GameLighting::fill_externs(GBuffer& gb, const ViewMatrices& vm, const Light
         ext_.note_estimate("extern 43 +0x30 = 1, +0x34 = 0 (shadow strength / filter)", unshadowed);
     }
     if (!ext_.zero_policy(ext::ShadowMask)) ext_.zero_when_missing(ext::ShadowMask, "no shadow pass yet (sun shadow mask not rendered): zero");
-    ext_.set_texture(0x5D, 0x00, nullptr);  // produced this frame by the native material AO copy
+    ext_.set_texture(direct_resources_ ? 0x5C : 0x5D, 0x00, nullptr);  // produced this frame by the native material AO copy
     if (!ext_.zero_policy(ext::VolumeFog)) ext_.zero_when_missing(ext::VolumeFog, "no volumetric fog pass yet: zero");
     // Marathon's original consumers differ from the reference game's frame layout:
     // uber light C0 is Texture3D; shading D0 is the thin-film/iridescence table;
@@ -2237,11 +2319,11 @@ void GameLighting::render(Gpu& gpu, ID3D12GraphicsCommandList* cl, GBuffer& gb, 
         }
         if (sky_ambient || copy_material_ao) {
             Gpu::barrier(cl, material_ao_.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
-            ext_.set_texture(0x5D, 0x00, material_ao_.Get());
+            ext_.set_texture(direct_resources_ ? 0x5C : 0x5D, 0x00, material_ao_.Get());
         }
         if (!cubemaps_.empty() && own_env) {
-            if (!ext_.texture(0x5D, 0x00).resource)
-                ext_.estimate_texture(0x5D, 0x00, unshadowed_.Get(), "material AO copy unavailable: unoccluded (white)");
+            if (!ext_.texture(direct_resources_ ? 0x5C : 0x5D, 0x00).resource)
+                ext_.estimate_texture(direct_resources_ ? 0x5C : 0x5D, 0x00, unshadowed_.Get(), "material AO copy unavailable: unoccluded (white)");
             { ProfileScope ps_("frame.light.cubemaps"); draw_cubemaps(gpu, cl, gb, vm, scopes, p.probe_distance_fade); }
             ext_.note_estimate("light buffers: cubemap volumes read material AO, then local lights, then the SSAO multiply",
                                "material AO copy matches the cubemap AO input; engine pass order not in game data");
@@ -2877,18 +2959,26 @@ void GameLighting::set_lights(PackageManager& pm, Gpu& gpu, std::span<const MapL
     std::unordered_map<uint32_t, std::shared_ptr<const Technique>> techniques;
     std::map<std::string, size_t> failures;
     const Scope* scopes[] = {&frame_scope_, &view_scope_};
+    auto pipeline_key = [](const Technique& tech) {
+        std::string key;
+        for (auto which : {ShaderStage::Vertex, ShaderStage::Pixel}) {
+            const auto& stage = tech.stage(which);
+            key += std::format("{:08X}:", stage.shader.value);
+            for (const auto& texture : stage.textures) key += std::format("t{}={:08X},", texture.slot, texture.texture.value);
+            for (const auto& sampler : stage.samplers) key += std::format("s{:08X},", sampler.value);
+            for (const auto& write : stage.heap_writes) {
+                if (write.external) continue;
+                key += std::format("h{}:{}={:08X},", uint8_t(write.kind), write.reg, stage.heap_resources.at(write.index).value);
+            }
+            key += '|';
+        }
+        return key;
+    };
     for (const MapLight* l : lights) {
         try {
             auto& tech = techniques[l->technique.value];
             if (!tech) tech = std::make_shared<const Technique>(load_technique(pm, l->technique));
-            std::string key;
-            for (auto which : {ShaderStage::Vertex, ShaderStage::Pixel}) {
-                const auto& st = tech->stage(which);
-                key += std::format("{:08X}:", st.shader.value);
-                for (const auto& t : st.textures) key += std::format("t{}={:08X},", t.slot, t.texture.value);
-                for (const auto& sm : st.samplers) key += std::format("s{:08X},", sm.value);
-                key += '|';
-            }
+            const auto key = pipeline_key(*tech);
             auto it = keys.find(key);
             if (it == keys.end()) {
                 const uint32_t index = uint32_t(light_pipelines_.size());
@@ -2918,7 +3008,7 @@ void GameLighting::set_lights(PackageManager& pm, Gpu& gpu, std::span<const MapL
                 }
                 if (local.grid_falloff == -2) local.grid_falloff = -1;
                 const auto program = disassemble_tfx(ps.bytecode);
-                if (auto at = program.find("push_extern_float 04 54"); at != std::string::npos)
+                if (auto at = program.find(direct_resources_ ? "push_extern_float 04 64" : "push_extern_float 04 54"); at != std::string::npos)
                     if (auto pop = program.find("pop_output ", at); pop != std::string::npos)
                         local.grid_weight = std::stoi(program.substr(pop + 11, 2), nullptr, 16);
             }
@@ -2932,14 +3022,7 @@ void GameLighting::set_lights(PackageManager& pm, Gpu& gpu, std::span<const MapL
                 try {
                     auto& stech = techniques[l->shadow_technique.value];
                     if (!stech) stech = std::make_shared<const Technique>(load_technique(pm, l->shadow_technique));
-                    std::string skey = "S";
-                    for (auto which : {ShaderStage::Vertex, ShaderStage::Pixel}) {
-                        const auto& st = stech->stage(which);
-                        skey += std::format("{:08X}:", st.shader.value);
-                        for (const auto& t : st.textures) skey += std::format("t{}={:08X},", t.slot, t.texture.value);
-                        for (const auto& sm : st.samplers) skey += std::format("s{:08X},", sm.value);
-                        skey += '|';
-                    }
+                    const auto skey = "S" + pipeline_key(*stech);
                     auto sit = keys.find(skey);
                     if (sit == keys.end()) {
                         const uint32_t index = uint32_t(light_pipelines_.size());
@@ -3066,21 +3149,20 @@ float light_distance(const MapLight& l, const V3& eye) {
 // +0x100..+0x130). +0x150: the record's diffuse / specular weight, +0x154 its shadow weight
 // (1 on all of Outpost's shadowing lights), +0x160 the light fade.
 template <class Sink>
-void write_light_record(Sink& sink, const MapLight& l, const V3& eye, bool shadowed, bool records, float light_fade) {
-    if (!records) {
-        for (uint32_t k = 0; k < 4; ++k) sink.set(ext::DeferredLight, 0x100 + 16 * k, float4{0, 0, 0, 1});
-        sink.set(ext::DeferredLight, 0x140, float4{0, 0, 0, 0});
-        sink.set(ext::DeferredLight, 0x150, float4{1, shadowed ? 1.0f : 0.0f, 0, 0});
-        sink.set(ext::DeferredLight, 0x160, 1.0f);
-        return;
+void write_light_record(Sink& sink, const MapLight& l, const V3& eye, bool shadowed, bool records, float light_fade, bool direct) {
+    for (uint32_t k = 0; k < (direct ? 6u : 4u); ++k) {
+        const float* p = k < 4 ? &l.params[size_t(k) * 4] : l.extra_clipping[k - 4].data();
+        const auto plane = records ? float4{p[0], p[1], p[2], p[3] + p[0] * eye.x + p[1] * eye.y + p[2] * eye.z}
+                                   : float4{0, 0, 0, 1};
+        sink.set(ext::DeferredLight, 0x100 + 16 * k, plane);
     }
-    for (uint32_t k = 0; k < 4; ++k) {
-        const float* p = &l.params[size_t(k) * 4];
-        sink.set(ext::DeferredLight, 0x100 + 16 * k, float4{p[0], p[1], p[2], p[3] + p[0] * eye.x + p[1] * eye.y + p[2] * eye.z});
-    }
-    sink.set(ext::DeferredLight, 0x140, float4{l.params[16], l.params[17], l.params[18], l.params[19]});
-    sink.set(ext::DeferredLight, 0x150, float4{l.params[20], shadowed ? l.params[21] : 0.0f, l.params[22], l.params[23]});
-    sink.set(ext::DeferredLight, 0x160, light_fade);  // the PS scales both outputs by saturate(+0x160) (cb0[36].x)
+    const auto exponents = records ? float4{l.params[16], l.params[17], l.params[18], l.params[19]} : float4{};
+    const auto weights = records ? float4{l.params[20], shadowed ? l.params[21] : 0.0f, l.params[22], l.params[23]}
+                                 : float4{1, shadowed ? 1.0f : 0.0f, 0, 0};
+    if (direct) sink.set(ext::DeferredLight, 0x170, records ? l.extra_clipping[2] : float4{});
+    sink.set(ext::DeferredLight, direct ? 0x160 : 0x140, exponents);
+    sink.set(ext::DeferredLight, direct ? 0x180 : 0x150, weights);
+    sink.set(ext::DeferredLight, direct ? 0x190 : 0x160, records ? light_fade : 1.0f);
 }
 }  // namespace
 
@@ -3218,7 +3300,7 @@ void GameLighting::write_light(Sink& sink, const LocalLight& ll, const ViewMatri
     sink.set(ext::DeferredLight, 0x40, relative_to_box);
     sink.set(ext::DeferredLight, 0xC0, node_rel);
     // +0x154 is the weight of the shadow term in the shadowing PS (lit = 1 + w * (taps - 1)).
-    write_light_record(sink, l, vm.eye, shadowed, light_records_, light_fade(l, vm.eye));
+    write_light_record(sink, l, vm.eye, shadowed, light_records_, light_fade(l, vm.eye), direct_resources_);
     if (shadowed) {  // bind_light_shadow's values
         sink.set(6, 0x18, float(ll.shadow->size));
         sink.set(6, 0x1C, float(ll.shadow->size));
@@ -3599,7 +3681,7 @@ void GameLighting::render_volumetrics(Gpu& gpu, ID3D12GraphicsCommandList* cl, G
         sink.set(ext::DeferredLight, 0x40, rel_to_box);
         sink.set(ext::DeferredLight, 0x80, box_to_rel);
         sink.set(ext::DeferredLight, 0xC0, node_rel);
-        write_light_record(sink, l, vm.eye, shadowed, light_records_, light_fade(l, vm.eye));
+        write_light_record(sink, l, vm.eye, shadowed, light_records_, light_fade(l, vm.eye), direct_resources_);
         if (shadowed) {  // bind_light_shadow's values
             sink.set(6, 0x18, float(ll.shadow->size));
             sink.set(6, 0x1C, float(ll.shadow->size));
@@ -4005,7 +4087,7 @@ void GameLighting::filter_specular_cubes(PackageManager& pm, Gpu& gpu, std::span
     static const float4 kForward[6] = {{1, 0, 0, 0}, {-1, 0, 0, 0}, {0, 1, 0, 0}, {0, -1, 0, 0}, {0, 0, 1, 0}, {0, 0, -1, 0}};
     static const float4 kAxisX[6] = {{0, 0, 1, 0}, {0, 0, -1, 0}, {-1, 0, 0, 0}, {-1, 0, 0, 0}, {-1, 0, 0, 0}, {1, 0, 0, 0}};
     static const float4 kAxisY[6] = {{0, 1, 0, 0}, {0, 1, 0, 0}, {0, 0, -1, 0}, {0, 0, 1, 0}, {0, 1, 0, 0}, {0, 1, 0, 0}};
-    constexpr uint8_t kFilter = 84;
+    const uint8_t filter = direct_resources_ ? 83 : 84;
     std::array<float4, 16> vs_scope{};  // the full-screen VS reads cb12[13].x (depth) only
     const auto vs_cb = gpu.dynamic(sizeof(vs_scope));
     std::memcpy(vs_cb.cpu, vs_scope.data(), sizeof(vs_scope));
@@ -4058,13 +4140,13 @@ void GameLighting::filter_specular_cubes(PackageManager& pm, Gpu& gpu, std::span
         const D3D12_VIEWPORT vp{0, 0, float(size), float(size), 0, 1};
         const D3D12_RECT sc{0, 0, LONG(size), LONG(size)};
         for (uint32_t f = 0; f < 6; ++f) {
-            ext_.set(kFilter, 0xB0, kForward[f]);
-            ext_.set(kFilter, 0xA0, kAxisX[f]);
-            ext_.set(kFilter, 0x90, kAxisY[f]);
-            ext_.set(kFilter, 0xC8, roughness_mip);
-            ext_.set(kFilter, 0xC4, last_mip);
-            ext_.set(kFilter, 0xCC, source_size);
-            ext_.set_texture(kFilter, 0x108, source, DXGI_FORMAT_UNKNOWN, 0, 0, source_mip);
+            ext_.set(filter, 0xB0, kForward[f]);
+            ext_.set(filter, 0xA0, kAxisX[f]);
+            ext_.set(filter, 0x90, kAxisY[f]);
+            ext_.set(filter, 0xC8, roughness_mip);
+            ext_.set(filter, 0xC4, last_mip);
+            ext_.set(filter, 0xCC, source_size);
+            ext_.set_texture(filter, 0x108, source, DXGI_FORMAT_UNKNOWN, 0, 0, source_mip);
             const auto h = rtv(target, mip, f);
             cl->OMSetRenderTargets(1, &h, FALSE, nullptr);
             cl->RSSetViewports(1, &vp);
@@ -4114,7 +4196,7 @@ void GameLighting::filter_specular_cubes(PackageManager& pm, Gpu& gpu, std::span
         gpu.flush();
         gpu.transient_rewind(mark);
     }
-    ext_.set_texture(kFilter, 0x108, nullptr);
+    ext_.set_texture(filter, 0x108, nullptr);
 }
 
 void GameLighting::draw_cubemaps(Gpu& gpu, ID3D12GraphicsCommandList* cl, const GBuffer& gb, const ViewMatrices& vm, const ScopeBufferFn& scopes, bool distance_fade) {
@@ -4200,21 +4282,30 @@ void GameLighting::draw_cubemaps(Gpu& gpu, ID3D12GraphicsCommandList* cl, const 
             ext_.note_estimate("cubemap relighting cb11[19..20] from cubemap_bounce_scale, cubemap_relighting_sky_intensity, channel 8F552B79, sun_intensity / 10, sun_color and sun_light_direction; cb11[15].z = 2z, or 60 (2z - 1)^4 + 1 above 0.5",
                 "formula of the D2 engine's cubemap constant function (Alkahest); the Marathon PS reads the same slots, its engine code is not in game data. sun_light_direction is the channel's value (nim does not write the sun into it)");
         }
-        const auto vs_cb = upload(vs), ps_cb = upload(ps);
-        const ScopeBufferFn volume_scopes = [&](ShaderStage stage, uint32_t reg) -> D3D12_GPU_VIRTUAL_ADDRESS {
-            if (reg == 11) return stage == ShaderStage::Vertex ? vs_cb : ps_cb;
-            return scopes(stage, reg);
-        };
-        // The VS places -position (the cube turned inside out); the far side is drawn as for lights.
-        M4 l2w = m4(m.local_to_world);
-        for (int c = 0; c < 3; ++c)
-            for (auto& x : l2w.c[c]) x = -x;
-        const bool mirrored = det4(mul(vm.vp_abs, l2w)) > 0;
-        GamePipeline& gp = *cubemap_pipelines_[cv.pipeline + (mirrored ? 1 : 0)];
-        std::vector<std::pair<uint32_t, ID3D12Resource*>> textures{{0, cv.specular.Get()}};
-        if (cv.alpha) textures.push_back({1, cv.alpha.Get()});
-        if (cv.diffuse) textures.push_back({2, cv.diffuse.Get()});
         try {
+            // The revised cubemap volume scope stores the engine's views in cb11[29..31].x.
+            if (direct_resources_) {
+                auto descriptor = [&](ID3D12Resource* resource, BindingKind kind) {
+                    return std::bit_cast<float>(game_resource_index(gpu, ExternStore::Tex{resource}, kind));
+                };
+                ps[29][0] = descriptor(cv.specular.Get(), BindingKind::TextureCube);
+                if (cv.alpha) ps[30][0] = descriptor(cv.alpha.Get(), BindingKind::TextureCube);
+                if (cv.diffuse) ps[31][0] = descriptor(cv.diffuse.Get(), BindingKind::Texture3D);
+            }
+            const auto vs_cb = upload(vs), ps_cb = upload(ps);
+            const ScopeBufferFn volume_scopes = [&](ShaderStage stage, uint32_t reg) -> D3D12_GPU_VIRTUAL_ADDRESS {
+                if (reg == 11) return stage == ShaderStage::Vertex ? vs_cb : ps_cb;
+                return scopes(stage, reg);
+            };
+            // The VS places -position (the cube turned inside out); the far side is drawn as for lights.
+            M4 l2w = m4(m.local_to_world);
+            for (int c = 0; c < 3; ++c)
+                for (auto& x : l2w.c[c]) x = -x;
+            const bool mirrored = det4(mul(vm.vp_abs, l2w)) > 0;
+            GamePipeline& gp = *cubemap_pipelines_[cv.pipeline + (mirrored ? 1 : 0)];
+            std::vector<std::pair<uint32_t, ID3D12Resource*>> textures{{0, cv.specular.Get()}};
+            if (cv.alpha) textures.push_back({1, cv.alpha.Get()});
+            if (cv.diffuse) textures.push_back({2, cv.diffuse.Get()});
           if (cubemap_csg_diagnostic_) {
             cl->OMSetRenderTargets(0, nullptr, FALSE, &gb.dsv_ro);
             cl->ClearDepthStencilView(gb.dsv_ro, D3D12_CLEAR_FLAG_STENCIL, 0, 0, 0, nullptr);

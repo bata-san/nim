@@ -169,6 +169,9 @@ private:
 // A null view of the kind (reads zero): for estimated, unsupplied world-state resources only.
 void write_null_srv(ID3D12Device* device, BindingKind kind, D3D12_CPU_DESCRIPTOR_HANDLE handle);
 // Writes only a supplied original resource view; missing metadata is an error.
+uint32_t game_sampler_index(Gpu& gpu, const SamplerDesc& sampler);
+uint32_t game_resource_index(Gpu& gpu, const ExternStore::Tex& view, BindingKind kind, bool uav = false);
+BindingKind game_heap_kind(const ExternStore::Tex& view, uint8_t type, bool uav = false);
 void write_game_srv(ID3D12Device* device, const ExternStore::Tex& view, BindingKind kind,
                     D3D12_CPU_DESCRIPTOR_HANDLE handle);
 
@@ -295,6 +298,8 @@ public:
 
 private:
     struct Stage {
+        std::map<uint32_t, uint32_t> heap_samplers;
+        std::map<uint32_t, ComPtr<ID3D12Resource>> heap_textures;
         ShaderStage which = ShaderStage::Vertex;
         TechniqueStage tfx;
         std::vector<ShaderBinding> bindings;
@@ -496,6 +501,7 @@ private:
     void fill_externs(GBuffer& gb, const ViewMatrices& vm, const LightingParams& p, bool shadowed);
 
     RenderGlobals globals_;
+    bool direct_resources_ = false;
     Scope frame_scope_, view_scope_;
     ExternStore ext_;
     std::map<uint32_t, float> global_overrides_;

@@ -224,6 +224,8 @@ struct PreparedMesh {
         bool vs_live = false, ps_live = false;
         std::array<uint8_t, 2> preview_sky_weights{};
         std::map<uint32_t, SamplerDesc> vs_samplers, ps_samplers;
+        std::map<uint32_t, SamplerDesc> vs_heap_samplers, ps_heap_samplers;
+        std::map<uint32_t, std::shared_ptr<const Texture>> vs_heap_textures, ps_heap_textures;
         // Constant buffers the object supplies itself (terrain: VS b11 = position offset and
         // texcoord transform), by (stage, register).
         std::map<std::pair<ShaderStage, uint32_t>, std::vector<float4>> own_cbuffers;
@@ -457,6 +459,9 @@ public:
 
 private:
     struct Item {
+        std::map<uint32_t, uint32_t> ps_heap_samplers, vs_heap_samplers;
+        D3D12_GPU_VIRTUAL_ADDRESS heap_model_address = 0;
+        bool heap_chunk = false;
         // Moved, not copied, when items_ grows (std::map's move is not declared noexcept).
         Item() = default;
         Item(Item&&) noexcept = default;
@@ -514,7 +519,7 @@ private:
             bool operator==(const WrittenView&) const = default;
         };
         std::map<uint32_t, WrittenView> written;
-        std::map<uint32_t, ComPtr<ID3D12Resource>> textures, vs_textures;
+        std::map<uint32_t, ComPtr<ID3D12Resource>> textures, vs_textures, vs_heap_textures, ps_heap_textures;
     };
     static constexpr uint32_t kPsSrvs = 32, kVsSrvs = 32, kItemSrvs = kPsSrvs + kVsSrvs;
     static constexpr uint32_t kSrvCopies = Gpu::kFramesInFlight + 1;
@@ -578,6 +583,7 @@ private:
     VisibilityPass visibility_pass_ = CameraVisibility;
     std::map<uint32_t, ChannelUse> channels_;
     std::vector<Item> items_;
+    bool direct_materials_ = false;
     struct TransparentDraw { const Item* item; uint32_t instance; float depth; V3 centre; bool sky; };
     // Retain capacity across frames; the authored stable sorting policy is unchanged.
     std::vector<TransparentDraw> transparent_draw_scratch_;

@@ -372,7 +372,7 @@ void GameLighting::render_distortions(Gpu& gpu, ID3D12GraphicsCommandList* cl, c
     Gpu::barrier(cl, distorted_hdr_.Get(), sample, target);
     viewport(cl, w_, h_);
     cl->OMSetRenderTargets(1, &resolved, FALSE, nullptr);
-    constexpr uint8_t resolve = 0x6A;
+    const uint8_t resolve = direct_resources_ ? 0x69 : 0x6A;
     ext_.set(resolve, 0x70, offset);
     ext_.set_texture(resolve, 0x68, distortion_.Get());
     ext_.set_texture(resolve, 0x58, hdr_.Get());
@@ -743,7 +743,8 @@ void GameLighting::render_post(Gpu& gpu, ID3D12GraphicsCommandList* cl, GBuffer&
     if (resolve_to_scratch)
         Gpu::barrier(cl, scratch, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
     auto finish_sdr = [&] {
-        constexpr uint8_t kScaler = 0x48, kGamma = 0x49;
+        const uint8_t kScaler = direct_resources_ ? 0x47 : 0x48;
+        const uint8_t kGamma = direct_resources_ ? 0x48 : 0x49;
         auto* source = resolved;
         auto apply = [&](GamePipeline& pipeline) {
             auto* output = source == lit ? scratch : lit;
@@ -817,7 +818,7 @@ void GameLighting::render_post(Gpu& gpu, ID3D12GraphicsCommandList* cl, GBuffer&
         //   w = cb0[4] + (cb0[5] - cb0[4]) * motion.z   history kept by the clip (luma change <= cb0[7])
         //   w = lerp(cb0[3], cb0[6], saturate(|motion px| / 50)^0.9)   otherwise
         //   out = frame * (1 - w) + clipped history * w
-        constexpr uint8_t kTaa = 0x6A;
+        const uint8_t kTaa = direct_resources_ ? 0x69 : 0x6A;
         e.set(kTaa, 0x00, 0.75f * k);
         e.set(kTaa, 0x04, 0.92f * k);
         e.set(kTaa, 0x08, 0.92f * k);

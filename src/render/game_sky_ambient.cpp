@@ -144,14 +144,14 @@ void GameLighting::prepare_overhead_occlusion(Gpu& gpu, ID3D12GraphicsCommandLis
         overhead_scale_ = top.scale;
         overhead_offset_ = top.offset;
     }
-    constexpr uint8_t kOverhead = 82;
+    const uint8_t kOverhead = direct_resources_ ? 81 : 82;
     ext_.set_texture(kOverhead, 0x00, top.mask.Get(), DXGI_FORMAT_R32_FLOAT);
     ext_.set_texture(kOverhead, 0x08, overhead_vsm_tex_.Get(), kVsm);
     ext_.set(kOverhead, 0x10, float4{top.scale[0], top.scale[1], top.scale[2], 1});
     ext_.set(kOverhead, 0x20, float4{top.offset[0], top.offset[1], top.offset[2], 1});
-    ext_.note_estimate(std::format("overhead occlusion: nim's {}^2 top-down depth of the loaded scene as extern 82 +0x00, "
+    ext_.note_estimate(std::format("overhead occlusion: nim's {}^2 top-down depth of the loaded scene as extern {} +0x00, "
                                    "its {}^2 variance map (the engine's sample_and_blur_variance_map_9x9) as +0x08, edge fade at uv 1",
-                                   source, size),
+                                   source, kOverhead, size),
                        "the engine's overhead occlusion render (its extent, resolution and geometry) is not in game data");
 }
 

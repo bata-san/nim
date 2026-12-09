@@ -37,6 +37,21 @@ struct TfxSampler {
     uint8_t index = 0;   // index into the stage's sampler list (PushSampler)
 };
 
+enum class TfxHeapKind : uint8_t { Texture, Sampler, Uav };
+struct TfxHeapWrite {
+    TfxHeapKind kind;
+    uint16_t reg;          // x lane of this float4 register
+    uint16_t index = 0;    // resource-list index for authored views
+    uint8_t view_type = 0;
+    uint8_t extern_id = 0, offset = 0;
+    bool external = false;
+};
+struct TfxHeapProgram {
+    std::vector<uint8_t> values;
+    std::vector<TfxHeapWrite> writes;
+};
+TfxHeapProgram decode_heap_tfx(std::span<const uint8_t> bytecode, bool sequencer = false);
+
 struct TfxResult {
     std::vector<TfxExternTexture> extern_textures;
     std::vector<TfxExternTexture> extern_uavs;

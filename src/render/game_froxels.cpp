@@ -87,7 +87,9 @@ void GameLighting::render_froxels(Gpu& gpu, ID3D12GraphicsCommandList* cl, const
     auto* density_volume = froxel_density_vol_[write_index].Get();
     auto* history = reproject ? froxel_density_vol_[froxel_density_index_].Get() : no_atmosphere_.Get();
     constexpr float kHistoryWeight = 0.75f;
-    constexpr uint8_t F = 0x65, S = 6, I = 81;
+    constexpr uint8_t S = 6;
+    const uint8_t I = direct_resources_ ? 80 : 81;
+    const uint8_t F = direct_resources_ ? 0x64 : 0x65;
     ext_.set(F, 0x00, float4{float(width), float(height), float(kFroxelDepth), 0});
     // Previous reverse-Z device depth reconstructs as 1 / (A + B * depth).
     ext_.set(F, 0x10, float4{1 / vm.fx, 1 / vm.fy, 0, reproject ? 1 / previous.near_plane : 0});

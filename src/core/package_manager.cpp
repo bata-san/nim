@@ -139,6 +139,11 @@ std::vector<uint8_t> PackageManager::read_range(TagHash h, uint64_t offset, size
     return p.read_entry_range(h.entry_index(), offset, size);
 }
 
+bool PackageManager::direct_shader_resources(const std::function<bool()>& detect) {
+    std::call_once(open_->direct_shader_once, [&] { open_->direct_shader_resources = detect(); });
+    return open_->direct_shader_resources;
+}
+
 void PackageManager::build_hash64_index() {
     if (h64_) return;
     std::call_once(open_->hash64_once, [this] {

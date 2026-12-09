@@ -182,6 +182,8 @@ struct MapLight {
     // (n, d) at +0x00..+0x3F (unused ones (0, 0, -1, 500000)), their exponents at +0x40 and the
     // diffuse / shadow weights at +0x50 (+0x150 / +0x154).
     std::array<float, 24> params{};
+    // The revised records extend the four legacy planes and add a second exponent vector.
+    std::array<std::array<float, 4>, 3> extra_clipping{};
     std::array<float, 3> lo{}, hi{};   // world bounds of the light volume
     bool shadowing = false;
     TagHash shadow_technique;          // SShadowingLight +0xD8: lighting_apply with the shadow map

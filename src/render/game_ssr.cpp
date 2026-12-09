@@ -11,7 +11,6 @@ namespace nim {
 namespace {
 constexpr auto kRead = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
 constexpr auto kUav = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
-constexpr uint8_t kSsr = 0x6D, kTrace = 0x6F;
 
 M4 inverse4(const M4& m) {
     double a[4][8];
@@ -171,6 +170,8 @@ void GameLighting::keep_ssr_history(ID3D12GraphicsCommandList* cl, const ViewMat
 // Called with the specular IBL buffer (env_) in RENDER_TARGET state, the G-buffer readable and the
 // depth in DEPTH_READ | PIXEL_SHADER_RESOURCE; leaves them so.
 bool GameLighting::render_ssr(Gpu& gpu, ID3D12GraphicsCommandList* cl, GBuffer& gb, const ViewMatrices& vm, const LightingParams& p) {
+    const uint8_t kSsr = direct_resources_ ? 0x6C : 0x6D;
+    const uint8_t kTrace = direct_resources_ ? 0x6E : 0x6F;
     ssr_drawn_ = false;
     if (!p.ssr || !ssr_loaded_ || vm.ortho > 0) return false;
     if (ssr_w_ != w_ || ssr_h_ != h_) resize_ssr(gpu);
