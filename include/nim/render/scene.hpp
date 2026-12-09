@@ -558,13 +558,15 @@ private:
     // Shadow drawing subset: 0 = every caster, 1 = static casters (items index % parts == part),
     // 2 = moving casters (actors, posed or carried models, curtains).
     uint8_t shadow_filter_ = 0;
-    uint32_t shadow_part_ = 0, shadow_parts_ = 1;
+    static constexpr uint32_t kStaticShadowParts = 4;
+    uint32_t shadow_part_ = 0;
+    bool shadow_partitioned_ = false;
     uint64_t moving_casters_generation_ = UINT64_MAX;
     std::vector<size_t> moving_shadow_items_, moving_shadow_uncullable_;
     std::vector<uint32_t> moving_shadow_groups_;
     void index_moving_casters();
     bool moving_caster(const Item& it) const;
-    bool shadow_selected(size_t index) const;
+    const std::vector<size_t>& opaque_items(bool shadow);
     void draw_shadow_layer(Gpu& gpu, ID3D12GraphicsCommandList* cl, D3D12_CPU_DESCRIPTOR_HANDLE dsv, uint32_t size,
                            const ViewMatrices& vm, bool clear);
     struct VisibilityKey {
@@ -578,7 +580,9 @@ private:
     struct Visibility {
         std::optional<VisibilityKey> key;
         std::vector<uint32_t> static_indices, static_groups;
-        std::vector<size_t> opaque, blended;
+        std::vector<size_t> opaque, blended, static_shadow;
+        std::array<std::vector<size_t>, kStaticShadowParts> static_shadow_parts;
+        bool static_shadow_ready = false;
     };
     std::array<Visibility, VisibilityPassCount> visibility_;
     VisibilityPass visibility_pass_ = CameraVisibility;

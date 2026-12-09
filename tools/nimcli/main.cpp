@@ -1390,6 +1390,13 @@ int cmd_particle_program(PackageManager& pm, TagHash tag) {
     for (const auto& ins : program.instructions) {
         std::print("{:04X}  {:02X}", ins.offset, ins.opcode);
         for (size_t i = 0; i < ins.operand_count; ++i) std::print(" {:02X}", ins.operands[i]);
+        if (ins.opcode == 0x56) {
+            // Hash operand uses bytecode order, unlike the little-endian channel table.
+            const auto& a = ins.operands;
+            const uint32_t hash = uint32_t(a[0]) << 24 | uint32_t(a[1]) << 16 | uint32_t(a[2]) << 8 | a[3];
+            std::print("  channel {:08X}{}", hash, std::ranges::find(program.channels, hash) == program.channels.end()
+                ? " (absent from definition's channel table)" : "");
+        }
         std::println("");
     }
     return 0;

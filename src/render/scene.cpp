@@ -3416,7 +3416,7 @@ void StaticMeshScene::update_materials(Gpu& gpu, uint32_t w, uint32_t h, const V
     const bool transparent = render_stage == kStageTransparent;
     const bool projected = render_stage == kStageProjectedDecal;
     const auto& candidates = projected ? projected_decal_items_ : transparent ? transparent_items_ :
-        render_stage == kStageDistortion ? distortion_items_ : render_stage == kStageDecal ? decal_items_ : visibility_[visibility_pass_].opaque;
+        render_stage == kStageDistortion ? distortion_items_ : render_stage == kStageDecal ? decal_items_ : opaque_items(shadow);
     if (!material_scratch_) material_scratch_ = std::make_unique<MaterialScratch>();
     // Material constants are evaluated after the walk, on the worker pool when the scene is a map
     // (no per-item extern writes): each live (object, technique, stage) once, into its first
@@ -3541,7 +3541,7 @@ void StaticMeshScene::update_materials(Gpu& gpu, uint32_t w, uint32_t h, const V
     };
     auto process = [&](size_t index, Chunk& chunk) {
         auto& it = items_[index];
-        if (shadow && (!it.shadow_pso || !shadow_selected(index))) return;
+        if (shadow && !it.shadow_pso) return;
         if (it.light_grid) it.light_grid_ready = frame_inputs && frame_inputs->texture(ext::Transparent, 0x28).resource;
         if (!item_instances(it)) return;  // culled this frame: not drawn, nothing to evaluate
       try {
@@ -3926,7 +3926,6 @@ void StaticMeshScene::draw_items(Gpu& gpu, ID3D12GraphicsCommandList* cl, uint8_
         for (const auto index : items) {
             const auto& it = items_[index];
             if (it.blended != blended || (shadow && !it.shadow_pso)) continue;
-            if (shadow && !shadow_selected(index)) continue;
             const uint32_t instances = item_instances(it);
             if (!instances) continue;
             const auto& set = sets_[it.buffers];
@@ -3956,7 +3955,7 @@ void StaticMeshScene::draw_items(Gpu& gpu, ID3D12GraphicsCommandList* cl, uint8_
         }
         return;
     }
-    const std::span<const size_t> opaque(stage == kStageDecal ? decal_items_ : visibility_[visibility_pass_].opaque);
+    const std::span<const size_t> opaque(stage == kStageDecal ? decal_items_ : opaque_items(shadow));
     std::array<DrawBundle*, kDrawBundles> bundles{};
     size_t available = 0;
     if (opaque.size() >= 1800 && bundles_allowed_) {
@@ -4709,6 +4708,7 @@ void StaticMeshScene::rebuild_visibility(const ViewMatrices& vm, uint32_t height
     visible.blended.clear();
     visible.static_indices.clear();
     visible.static_groups.clear();
+    visible.static_shadow_ready = false;
     const bool moving_only = visibility_pass_ == MovingShadowVisibility;
     // Each group is tested on the worker pool into its own lists; the streams are then gathered
     // in group order, so the result does not depend on the threads.
@@ -4718,6 +4718,7 @@ void StaticMeshScene::rebuild_visibility(const ViewMatrices& vm, uint32_t height
         view.visible = 0;
         view.visible_lods = 0;
         if (group.patrol_start && patrol_drones_active_) return;
+        if (shadow && !group.dynamic && !group.authored_shadow) return;
         float z = 0;
         if (outside(group.bounds, z)) return;
         view.visible_depths.clear();
@@ -4809,9 +4810,6 @@ void StaticMeshScene::rebuild_visibility(const ViewMatrices& vm, uint32_t height
             visible.static_indices.insert(visible.static_indices.end(), view.visible_indices.begin(), view.visible_indices.end());
         }
         const uint8_t stage = shadow && group.authored_shadow ? kStageShadow : 0;
-        // A static mesh casts with its authored shadow-stage parts only: the 96 of Outpost's 3726
-        // static groups with none (hanging cables, foliage, trim) do not cast (3.70, 推定).
-        if (shadow && !group.dynamic && !group.authored_shadow) continue;
         for (size_t index = group.first_item; index < group.end_item; ++index)
             if (items_[index].stage == stage && (group.dynamic || (items_[index].lod_mask & lods)) &&
                 (!moving_only || moving_caster(items_[index]))) {
@@ -4966,11 +4964,21 @@ void StaticMeshScene::index_moving_casters() {
         if (moving_caster(items_[i])) moving_shadow_uncullable_.push_back(i);
 }
 
-bool StaticMeshScene::shadow_selected(size_t index) const {
-    if (!shadow_filter_) return true;
-    const bool moving = moving_caster(items_[index]);
-    if (shadow_filter_ == 2) return moving;
-    return !moving && index % shadow_parts_ == shadow_part_;
+const std::vector<size_t>& StaticMeshScene::opaque_items(bool shadow) {
+    auto& view = visibility_[visibility_pass_];
+    if (!shadow || shadow_filter_ != 1) return view.opaque;
+    if (!view.static_shadow_ready) {
+        view.static_shadow.clear();
+        for (auto& part : view.static_shadow_parts) part.clear();
+        for (const size_t index : view.opaque) {
+            const auto& item = items_[index];
+            if (!item.shadow_pso || moving_caster(item)) continue;
+            view.static_shadow.push_back(index);
+            view.static_shadow_parts[index % kStaticShadowParts].push_back(index);
+        }
+        view.static_shadow_ready = true;
+    }
+    return shadow_partitioned_ ? view.static_shadow_parts[shadow_part_] : view.static_shadow;
 }
 
 void StaticMeshScene::draw_shadow_layer(Gpu& gpu, ID3D12GraphicsCommandList* cl, D3D12_CPU_DESCRIPTOR_HANDLE dsv, uint32_t size,
@@ -4995,7 +5003,6 @@ void StaticMeshScene::render_sun_shadow(Gpu& gpu, ID3D12GraphicsCommandList* cl,
             material_externs_->note_estimate("sun shadow: map origin snapped to 4 m; static casters redrawn over 4 frames on change "
                                              "and every 2 s, moving casters every frame",
                                              "single viewer shadow map; engine cascade update schedule unknown");
-        constexpr uint32_t kParts = 4;
         if (!shadow.static_layer.depth) shadow.make_layer(gpu, shadow.static_layer);
         if (!shadow.pending.depth) shadow.make_layer(gpu, shadow.pending);
         if (skin_dirty_) update_skin(gpu, cl);
@@ -5007,14 +5014,16 @@ void StaticMeshScene::render_sun_shadow(Gpu& gpu, ID3D12GraphicsCommandList* cl,
         const float target_half = shadow.half, target_range = shadow.range;
         auto& st = shadow.static_layer;
         auto& pd = shadow.pending;
-        const auto draw_static = [&](SunShadow::Layer& layer, uint32_t part, uint32_t parts) {
-            shadow_filter_ = 1, shadow_part_ = part, shadow_parts_ = parts;
+        const auto draw_static = [&](SunShadow::Layer& layer, uint32_t part, bool partitioned) {
+            shadow_filter_ = 1;
+            shadow_part_ = part;
+            shadow_partitioned_ = partitioned;
             draw_shadow_layer(gpu, cl, layer.dsv, shadow.size, layer.vm, part == 0);
-            shadow_filter_ = 0, shadow_part_ = 0, shadow_parts_ = 1;
+            shadow_filter_ = 0;
         };
         if (!shadow.static_ok) {  // nothing to show yet: draw it all now
             st.vm = target, st.half = target_half, st.range = target_range, st.generation = static_shadow_generation_;
-            draw_static(st, 0, 1);
+            draw_static(st, 0, false);
             shadow.static_ok = true;
             shadow.static_time = material_time_;
             ++shadow.static_serial;
@@ -5027,8 +5036,8 @@ void StaticMeshScene::render_sun_shadow(Gpu& gpu, ID3D12GraphicsCommandList* cl,
             if (stale || shadow.pending_step) {
                 if (shadow.pending_step == 0)
                     pd.vm = target, pd.half = target_half, pd.range = target_range, pd.generation = static_shadow_generation_;
-                draw_static(pd, shadow.pending_step, kParts);
-                if (++shadow.pending_step == kParts) {
+                draw_static(pd, shadow.pending_step, true);
+                if (++shadow.pending_step == kStaticShadowParts) {
                     std::swap(st, pd);
                     shadow.pending_step = 0;
                     shadow.static_time = material_time_;
