@@ -10,6 +10,7 @@ namespace nim {
 std::vector<PreparedEventTrack> prepare_event_tracks(PackageManager& pm, MapLayout& map) {
     if (map.event_groups.empty()) return {};
     const auto sources = index_actor_sources(pm);
+    const bool direct_tfx = uses_direct_tfx(pm);
     struct Resource {
         std::shared_ptr<const PreparedMesh> mesh;
         std::shared_ptr<const PreviewAnimation> binding;
@@ -34,9 +35,8 @@ std::vector<PreparedEventTrack> prepare_event_tracks(PackageManager& pm, MapLayo
                 if (models.size() != 1) continue;
                 placement.model = models.front();
             }
-            const bool payload = !group.route.empty() &&
-                (placement.entity == AssetTag{0x80AC9EEB, 0x80B3F91B}.in(pm) ||
-                 placement.entity == AssetTag{0x80B0F90C, 0x80B3F17F}.in(pm));
+            if (is_hidden_map_model(placement.model, direct_tfx)) continue;
+            const bool payload = !group.route.empty() && is_convoy_payload(placement.entity, direct_tfx);
             const auto [it, fresh] = resources.try_emplace({placement.entity, placement.model});
             auto& r = it->second;
             if (fresh) {
@@ -48,7 +48,7 @@ std::vector<PreparedEventTrack> prepare_event_tracks(PackageManager& pm, MapLayo
                             binding = prepare_preview_animation(pm, mesh, sources.rigs, sources.clips, placement.model);
                         if (binding && binding->model == placement.model && binding->clips.size() == 1) {
                             const auto& info = binding->clips.front();
-                            if (placement.model.value != 0x80B580E0 || info.tag.value == 0x80B580F4) {
+                            if (placement.model != kFlyoverModel.in(direct_tfx) || info.tag == kFlyoverClip.in(direct_tfx)) {
                                 auto clip = load_animation_clip(pm, info.tag);
                                 restrict_preview_clip(clip, info);
                                 r.clip = std::make_shared<const AnimationClip>(std::move(clip));
@@ -175,7 +175,7 @@ void EventPlayback::step(StaticMeshScene& scene, float dt) {
             }
         }
         std::array<float, 3> position{rows[3], rows[7], rows[11]};
-        if (kFlyoverModel.matches(track.placement.model) && !poses.empty() && poses.front().bones.size() > 1 &&
+        if (track.placement.model == kFlyoverModel.in(track.mesh->direct_tfx) && !poses.empty() && poses.front().bones.size() > 1 &&
             track.binding->skeleton.bind.size() > 1) {
             const auto point = (poses.front().bones[1] * track.binding->skeleton.bind[1]).translation;
             for (size_t axis = 0; axis < 3; ++axis)

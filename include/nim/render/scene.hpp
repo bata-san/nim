@@ -237,6 +237,7 @@ struct PreparedMesh {
     TagHash tag;
     TagHash assembly_root;
     bool dynamic = false;  // dynamic model (entity mesh) rather than a static mesh
+    bool direct_tfx = false;  // source package layout for build-specific asset tags
     bool no_drawable = false;  // dynamic model has no parts supported by the connected passes
     bool inferred_dynamic_lod = false;  // alternates of one piece: only the lowest external identifier drawn
     size_t region_hidden_parts = 0;     // parts of other region permutations left out (3.96)

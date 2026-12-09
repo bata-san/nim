@@ -772,9 +772,10 @@ int run(int argc, char** argv) {
                          event_player.tracks(event_preview), event_preview);
             if (list_events)
                 for (const auto& t : *event_tracks)
-                    std::println("  track {:016X} node {:016X} entity {} model {}{}{}{}", t.event, t.placement.node, t.placement.entity.str(),
-                                 t.placement.model.str(), t.idle_visible ? " idle-visible" : "", t.clip ? " clip" : "",
-                                 t.route.empty() ? "" : " route");
+                    std::println("  track {:016X} node {:016X} entity {} model {}{} clip {} route {} points / {:.1f} m",
+                                 t.event, t.placement.node, t.placement.entity.str(), t.placement.model.str(),
+                                 t.idle_visible ? " idle-visible" : "", t.clip ? t.clip->tag.str() : "-",
+                                 t.route.size(), t.route.empty() ? 0.0f : t.route.back().distance);
         }
         if (event_tracks && event_seconds) {
             event_player.play(scene, event_preview);
@@ -787,6 +788,9 @@ int run(int argc, char** argv) {
                 if (dt <= 0 || elapsed + dt >= *event_seconds) break;
                 elapsed += dt;
             }
+            if (list_events)
+                for (const auto& [node, position] : event_player.emitters())
+                    std::println("  event position {:016X} ({:.2f}, {:.2f}, {:.2f})", node, position[0], position[1], position[2]);
         }
         scene.finish(gpu, mesh_tag, V3{focus[0], focus[1], focus[2]}, std::min(map_radius, geometry_extent) * 0.6f);
         std::println("loaded {} meshes / {} instances in {:.1f}s", scene.mesh_count(), scene.instance_count(),

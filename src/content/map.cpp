@@ -2142,8 +2142,13 @@ size_t hide_scripted_nodes(PackageManager& pm, MapLayout& map, TagHash activity,
                             if (placements.contains(point.id) && !point.model.is_none()) models.try_emplace(point.id, point.model);
                     });
                     for (const auto id : placements) models.try_emplace(id, TagHash());
-                    for (const auto& [id, model] : models)
-                        if (auto p = placement_of(id, model)) group.placements.push_back(*p);
+                    for (const auto& [id, model] : models) {
+                        if (auto p = placement_of(id, model)) {
+                            if (!group.route.empty() && is_convoy_payload(p->entity, uses_direct_tfx(pm)))
+                                map.hidden_nodes.insert(id);
+                            group.placements.push_back(*p);
+                        }
+                    }
                     map.event_groups.push_back(std::move(group));
                 }
             }

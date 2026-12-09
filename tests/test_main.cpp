@@ -1,5 +1,6 @@
 // Unit tests that do not need a game install.
 #include "nim/content/animation.hpp"
+#include "nim/content/asset_tags.hpp"
 #include "nim/content/audio.hpp"
 #include "nim/content/map_audio.hpp"
 #include "nim/content/codex.hpp"
@@ -35,6 +36,12 @@ static int g_failures = 0;
     } while (0)
 
 int main() {
+    // Map exclusions select only tags belonging to the loaded package layout.
+    CHECK(is_hidden_map_model(TagHash(0x80B07D64), false));
+    CHECK(!is_hidden_map_model(TagHash(0x80B07D64), true));
+    CHECK(is_hidden_map_model(TagHash(0x80B3DA72), true));
+    CHECK(!is_hidden_map_model(TagHash(0x80B3DA72), false));
+    CHECK(!is_hidden_map_model(TagHash{}, true));
     // Particle-specific field operands must not be consumed as material TFX opcodes.
     {
         std::vector<uint8_t> definition(0x180);
