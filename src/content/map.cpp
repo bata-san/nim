@@ -2132,12 +2132,16 @@ ParticleSystem load_particle_system(PackageManager& pm, TagHash tag) {
     s.draw = r.tag_at(0x14);
     const auto def = pm.read(s.definition);
     TagReader dr(def);
-    if (def.size() < 0x138 || dr.u32_at(0x120) != 0x811C9DC5u)
+    // The revised header adds a word before the record widths and grows the
+    // fixed part preceding the spawn expressions by two words.
+    const bool revised = def.size() >= 0x140 && dr.u32_at(0x128) == 0x811C9DC5u;
+    const size_t spawn_shift = revised ? 8 : 0;
+    if (def.size() < 0x138 + spawn_shift || dr.u32_at(0x120 + spawn_shift) != 0x811C9DC5u)
         throw std::runtime_error(std::format("{}: unknown particle definition layout", s.definition.str()));
-    s.lifetime = dr.f32_at(0x128);
-    s.rate = dr.f32_at(0x134);
-    s.state_float4s = dr.u16_at(0x48);
-    s.instance_float4s = dr.u16_at(0x4C);
+    s.lifetime = dr.f32_at(0x128 + spawn_shift);
+    s.rate = dr.f32_at(0x134 + spawn_shift);
+    s.state_float4s = dr.u16_at(revised ? 0x4C : 0x48);
+    s.instance_float4s = dr.u16_at(revised ? 0x50 : 0x4C);
     if (d.size() >= 0x28) {
         const uint64_t h = r.u64_at(0x20);
         if (h && h != ~0ull) {

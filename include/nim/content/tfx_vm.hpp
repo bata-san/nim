@@ -49,6 +49,7 @@ struct TfxHeapWrite {
 struct TfxHeapProgram {
     std::vector<uint8_t> values;
     std::vector<TfxHeapWrite> writes;
+    std::vector<uint8_t> atlas_resources;
 };
 TfxHeapProgram decode_heap_tfx(std::span<const uint8_t> bytecode, bool sequencer = false);
 

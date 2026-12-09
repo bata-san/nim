@@ -1381,7 +1381,10 @@ int run(int argc, char** argv) {
         gl.render(gpu, commands, gb, vm, lp,
                   scene.has_transparent() || fx ? GameLighting::TransparentFn(transparents) : nullptr,
                   &shadow, scene.has_visible_light_grid() || (fx && particles.has_emitters_near(vm.eye)),
-                  !no_distortion && scene.has_visible_distortion() ? GameLighting::DistortionFn(distortions) : nullptr);
+                  !no_distortion && scene.has_visible_distortion() ? GameLighting::DistortionFn(distortions) : nullptr,
+                  fx && particles.has_opaque() ? GameLighting::OpaqueFxFn([&](auto* c) {
+                      particles.render(gpu, c, gb, {}, vm, gl.externs(), fx_delta, true);
+                  }) : nullptr);
     };
     if (game) {
         gl.init(pm, gpu);

@@ -327,7 +327,7 @@ void Gpu::begin_frame(uint32_t frame_index) {
     transient_end_ = transient_offset_ + transient_per_frame_;
 }
 
-std::optional<uint32_t> Gpu::find_transient_table(const std::vector<uint64_t>& key) {
+std::optional<uint32_t> Gpu::find_transient_table(std::span<const uint64_t> key) {
     const auto& cache = table_cache_[table_frame_];
     if (auto it = cache.find(key); it != cache.end()) {
         ++table_hits_;

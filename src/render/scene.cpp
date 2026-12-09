@@ -651,6 +651,8 @@ void StaticMeshScene::release(Gpu& gpu) {
     }
     for (auto& it : items_)
         if (it.owns_srv) gpu.srv().free(it.srv_first, kItemSrvs * it.srv_copies);
+    for (const auto& set : sets_)
+        if (set.heap_model_srv != UINT32_MAX) gpu.srv().free(set.heap_model_srv, 1);
     for (auto& p : pending_pipelines_) p.future.wait();  // compiling with this scene's root signatures
     pending_pipelines_.clear();
     transparent_draw_scratch_.clear();
@@ -2221,6 +2223,8 @@ void StaticMeshScene::add_mesh(Gpu& gpu, PreparedMesh&& mesh, const std::vector<
         distortion_items_.resize(distortion);
         decal_items_.resize(decals);
         projected_decal_items_.resize(projected_decals);
+        for (size_t k = sets; k < sets_.size(); ++k)
+            if (sets_[k].heap_model_srv != UINT32_MAX) gpu.srv().free(sets_[k].heap_model_srv, 1);
         sets_.resize(sets);
         info_.resize(infos);
         instance_total_ = instances;
@@ -2640,6 +2644,26 @@ void StaticMeshScene::add_mesh_parts(Gpu& gpu, PreparedMesh&& mesh, const std::v
         }
         const bool direct = item.ps_material.direct || item.vs_material.direct;
         item.heap_chunk = direct && !mesh.dynamic && !mesh.projected_decals && shader_uses_direct_heap(g.vs);
+        if (item.heap_chunk) {
+            auto& set = sets_.at(item.buffers);
+            if (!set.heap_model_cb) {
+                // Both the view and the chunk record are immutable until this mesh is released.
+                const uint32_t descriptor = gpu.srv().alloc(1);
+                try {
+                    const ExternStore::Tex view{set.t2.resource.Get(), DXGI_FORMAT_UNKNOWN, 0,
+                                                UINT(set.t2.size / 4), set.t2.offset / 4};
+                    write_game_srv(dev, view, BindingKind::RawBuffer, gpu.srv().cpu(descriptor));
+                    std::vector<float4> constants(16);
+                    constants[14][0] = std::bit_cast<float>(descriptor);
+                    set.heap_model_cb = upload_constants(gpu, constants);
+                    set.heap_model_srv = descriptor;
+                } catch (...) {
+                    gpu.srv().free(descriptor, 1);
+                    throw;
+                }
+            }
+        }
+
         if (direct) {
             for (const auto& [reg, sampler] : g.vs_heap_samplers) item.vs_heap_samplers[reg] = game_sampler_index(gpu, sampler);
             for (const auto& [reg, sampler] : g.ps_heap_samplers) item.ps_heap_samplers[reg] = game_sampler_index(gpu, sampler);
@@ -3354,8 +3378,7 @@ void StaticMeshScene::update_materials(Gpu& gpu, uint32_t w, uint32_t h, const V
     // A single entity preview writes per-model externs and replaces the evaluated address per
     // placement: evaluated in place, in order, on this thread. A map's items are walked on the
     // worker pool in fixed chunks whose results are merged in item order.
-    const bool deferred_evaluation = !assembled_ && !dynamic_ && !projected && !direct_materials_;
-    std::unordered_map<uint32_t, D3D12_GPU_VIRTUAL_ADDRESS> heap_models;
+    const bool deferred_evaluation = !assembled_ && !dynamic_ && !projected;
     using Chunk = MaterialScratch::Chunk;  // requests: (item, vs, key, origin)
     auto& chunks = material_scratch_->chunks;
     // Shared tables are claimed by the first item that reaches them in this call.
@@ -3480,19 +3503,6 @@ void StaticMeshScene::update_materials(Gpu& gpu, uint32_t w, uint32_t h, const V
         it.scope_addresses.resize(it.scope_slots.size());
         for (size_t k = 0; k < it.scope_slots.size(); ++k)
             it.scope_addresses[k] = {it.scope_slots[k].first, shared_scope(it.scope_slots[k].second)};
-        if (it.heap_chunk) {
-            auto [model, fresh] = heap_models.try_emplace(it.buffers, 0);
-            if (fresh) {
-                const ExternStore::Tex view{set.t2.resource.Get(), DXGI_FORMAT_UNKNOWN, 0, UINT(set.t2.size / 4), set.t2.offset / 4};
-                const auto index = game_resource_index(gpu, view, BindingKind::RawBuffer);
-                std::array<float4, 16> model_cb{};
-                model_cb[14][0] = std::bit_cast<float>(index);
-                const auto upload = gpu.dynamic(sizeof(model_cb));
-                std::memcpy(upload.cpu, model_cb.data(), sizeof(model_cb));
-                model->second = upload.gpu;
-            }
-            it.heap_model_address = model->second;
-        }
         auto evaluate = [&](const TechniqueStage& material, std::vector<float4>& cb, const GpuBuffer& fixed, bool vs) {
             if (!(vs ? it.vs_live : it.ps_live) && material.heap_writes.empty()) return fixed.gpu;
             const bool model_inputs = assembled_ || (set.model_channels && !set.model_channels->empty());
@@ -3633,8 +3643,7 @@ void StaticMeshScene::update_materials(Gpu& gpu, uint32_t w, uint32_t h, const V
         try {
             ChannelContext ec = job.channels;
             if (job.origin) ec.world_position = &job.origin_storage;
-            auto env = with_channels(base, ec, job.vs);
-            if (!job.vs) bind_atlases(env, it);
+            auto env = material_env(it, ec, job.vs);
             const auto& material = job.vs ? it.vs_material : it.ps_material;
             evaluate_tfx(material.bytecode, material.constants, material.cbuffer_init, job.vs ? it.vs_constants : it.ps_constants, env, false);
         } catch (const std::exception& ex) {
@@ -3645,12 +3654,18 @@ void StaticMeshScene::update_materials(Gpu& gpu, uint32_t w, uint32_t h, const V
     auto& job_addresses = material_scratch_->job_addresses;
     job_addresses.assign(jobs.size(), 0);
     for (size_t j = 0; j < jobs.size(); ++j) {
-        if (!jobs[j].error.empty()) continue;
-        const auto& it = items_[jobs[j].item];
-        const auto& cb = jobs[j].vs ? it.vs_constants : it.ps_constants;
-        const auto a = gpu.dynamic(cb.size() * sizeof(float4));
-        std::memcpy(a.cpu, cb.data(), cb.size() * sizeof(float4));
-        job_addresses[j] = a.gpu;
+        auto& job = jobs[j];
+        if (!job.error.empty()) continue;
+        auto& it = items_[job.item];
+        auto& cb = job.vs ? it.vs_constants : it.ps_constants;
+        try {
+            bind_heap_writes(it, job.vs ? it.vs_material : it.ps_material, cb, job.vs);
+            const auto upload = gpu.dynamic(cb.size() * sizeof(float4));
+            std::memcpy(upload.cpu, cb.data(), cb.size() * sizeof(float4));
+            job_addresses[j] = upload.gpu;
+        } catch (const std::exception& ex) {
+            job.error = ex.what();
+        }
     }
     for (const auto& [index, vs, j] : job_users) {
         auto& it = items_[index];
@@ -3719,7 +3734,7 @@ void StaticMeshScene::draw_items(Gpu& gpu, ID3D12GraphicsCommandList* cl, uint8_
         for (const auto& [param, address] : it.scope_addresses)
             set_cbv(param, reflection && param == advanced ? reflection->constants : address);
         for (const auto& [param, buffer] : it.own_cbvs) set_cbv(param, buffer.gpu);
-        if (it.heap_chunk) set_cbv(scope_root_parameter(ShaderStage::Vertex, 1), it.heap_model_address);
+        if (it.heap_chunk) set_cbv(scope_root_parameter(ShaderStage::Vertex, 1), set.heap_model_cb.gpu);
         const uint32_t first = it.srv_first + (srv_frame_ % it.srv_copies) * kItemSrvs;
         if (state.table != first) {
             state.table = first;

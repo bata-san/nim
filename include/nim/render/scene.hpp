@@ -460,7 +460,6 @@ public:
 private:
     struct Item {
         std::map<uint32_t, uint32_t> ps_heap_samplers, vs_heap_samplers;
-        D3D12_GPU_VIRTUAL_ADDRESS heap_model_address = 0;
         bool heap_chunk = false;
         // Moved, not copied, when items_ grows (std::map's move is not declared noexcept).
         Item() = default;
@@ -597,6 +596,8 @@ private:
         GpuBuffer ib, vb0, vb1, color;
         ComPtr<ID3D12Resource> skin_pos, skin_normal;
         GpuBuffer t2, inst;  // static meshes: instance records + mesh block, instance index stream
+        GpuBuffer heap_model_cb;
+        uint32_t heap_model_srv = UINT32_MAX;
         uint32_t instances = 1;
         uint32_t cull = UINT32_MAX;  // cull_groups_ index: this frame's visible instances
         D3D12_INDEX_BUFFER_VIEW ibv{};

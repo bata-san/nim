@@ -296,7 +296,7 @@ BindingKind game_heap_kind(const ExternStore::Tex& view, uint8_t type, bool uav)
 }
 
 uint32_t game_resource_index(Gpu& gpu, const ExternStore::Tex& view, BindingKind kind, bool uav) {
-    std::vector<uint64_t> key{UINT64_MAX, reinterpret_cast<uintptr_t>(view.resource), uint64_t(kind),
+    const std::array<uint64_t, 9> key{UINT64_MAX, reinterpret_cast<uintptr_t>(view.resource), uint64_t(kind),
                               uint64_t(view.format), view.stride, view.elements, view.first_element, view.mip, uav};
     if (auto cached = gpu.find_transient_table(key)) return *cached;
     const uint32_t index = gpu.transient_descriptors(1);
@@ -304,7 +304,7 @@ uint32_t game_resource_index(Gpu& gpu, const ExternStore::Tex& view, BindingKind
     if (uav) write_uav(gpu.device(), view, kind, handle);
     else if (view.resource) write_game_srv(gpu.device(), view, kind, handle);
     else write_null_srv(gpu.device(), kind, handle);
-    gpu.cache_transient_table(std::move(key), index, std::span(&view.resource, 1));
+    gpu.cache_transient_table({key.begin(), key.end()}, index, std::span(&view.resource, 1));
     return index;
 }
 
@@ -671,6 +671,18 @@ void GamePipeline::load(PackageManager& pm, Gpu& gpu, TagHash technique, std::sp
             else
                 st.heap_textures.emplace(write.reg, gpu.texture(load_texture(pm, tag), write.view_type == 2));
         }
+        std::map<uint32_t, std::pair<float4, uint16_t>> atlas_cache;
+        for (const auto index : ts.atlas_resources) {
+            const auto tag = ts.heap_resources.at(index);
+            auto [it, fresh] = atlas_cache.try_emplace(tag.value);
+            if (fresh) {
+                const auto texture = load_texture(pm, tag);
+                if (texture.tile_count <= 1 || !std::ranges::all_of(texture.tile_uv, [](float uv) { return uv > 0 && uv <= 1; }))
+                    throw std::runtime_error(std::format("{}: invalid authored atlas {}", ts.shader.str(), tag.str()));
+                it->second = {texture.tile_uv, texture.tile_count};
+            }
+            st.atlases.emplace(index, it->second);
+        }
         stages_.push_back(std::move(st));
     }
 
@@ -843,6 +855,18 @@ void GamePipeline::draw_volume(Gpu& gpu, ID3D12GraphicsCommandList* cl, const Ex
     execute(gpu, cl, ext, scopes, true, 0, 0, 0, &g);
 }
 
+void GamePipeline::evaluate_stage(const Stage& st, const TechniqueStage& tfx, std::span<float4> cb, const TfxEnvironment& env) {
+    if (tfx.bytecode.empty()) return;
+    if (st.atlases.empty()) {
+        run_tfx(tfx.bytecode, tfx.constants, cb, env, nullptr, false);
+        return;
+    }
+    auto atlas_env = env;
+    atlas_env.texture_layer_count = [&](uint8_t index) { return st.atlases.at(index).first; };
+    atlas_env.atlas_frame_count = [&](uint8_t index, uint8_t) { return float(st.atlases.at(index).second); };
+    run_tfx(tfx.bytecode, tfx.constants, cb, atlas_env, nullptr, false);
+}
+
 void GamePipeline::evaluate_stages(const TfxEnvironment& env, const Technique* materials, StageConstants& out) const {
     if (stages_.size() > out.size()) throw std::logic_error("evaluate_stages: more stages than StageConstants holds");
     for (size_t i = 0; i < stages_.size(); ++i) {
@@ -851,7 +875,7 @@ void GamePipeline::evaluate_stages(const TfxEnvironment& env, const Technique* m
         auto& cb = out[i];
         cb.assign(tfx.cbuffer_init.begin(), tfx.cbuffer_init.end());
         cb.resize(std::max<size_t>(cb.size(), cbuffer_floor_));
-        if (!tfx.bytecode.empty()) run_tfx(tfx.bytecode, tfx.constants, cb, env, nullptr, false);
+        evaluate_stage(st, tfx, cb, env);
     }
 }
 
@@ -949,16 +973,16 @@ void GamePipeline::execute(Gpu& gpu, ID3D12GraphicsCommandList* cl, const Extern
             if (!tfx.bytecode.empty()) {
                 if (!env) env = ext.environment();
                 try {
-                    run_tfx(tfx.bytecode, tfx.constants, cb, *env, nullptr, false);
+                    evaluate_stage(st, tfx, cb, *env);
                 } catch (const std::exception& ex) {
                     throw std::runtime_error(std::format("Technique {}: {}", tag_.str(), ex.what()));
                 }
             }
         }
-        const auto& cb = ahead ? (*geometry->constants)[stage_index] : st.constants;
-        std::vector<float4> direct_cb;
-        if (!tfx.heap_writes.empty()) {
-            direct_cb = cb;
+        const bool direct = !tfx.heap_writes.empty();
+        if (direct) {
+            auto& direct_cb = st.constants;
+            if (ahead) direct_cb.assign((*geometry->constants)[stage_index].begin(), (*geometry->constants)[stage_index].end());
             for (const auto& binding : tfx.heap_writes) {
                 uint32_t index = 0;
                 if (binding.kind == TfxHeapKind::Sampler) index = st.heap_samplers.at(binding.reg);
@@ -975,7 +999,7 @@ void GamePipeline::execute(Gpu& gpu, ID3D12GraphicsCommandList* cl, const Extern
                 direct_cb[binding.reg][0] = std::bit_cast<float>(index);
             }
         }
-        const auto& values = direct_cb.empty() ? cb : direct_cb;
+        const auto& values = ahead && !direct ? (*geometry->constants)[stage_index] : st.constants;
         D3D12_GPU_VIRTUAL_ADDRESS own_cb = 0;
         for (auto [reg, param] : st.cbvs) {
             if (int32_t(reg) == tfx.cbuffer_slot && !own_cb) {
@@ -1102,7 +1126,7 @@ void GamePipeline::validate(const ExternStore& ext, const ScopeBufferFn& scopes,
         const auto& textures = st.extern_textures;
         if (!st.tfx.bytecode.empty()) {
             if (!env) env = ext.environment();
-            run_tfx(st.tfx.bytecode, st.tfx.constants, cb, *env, nullptr, false);
+            evaluate_stage(st, st.tfx, cb, *env);
         }
         for (auto [reg, param] : st.cbvs)
             if (int32_t(reg) != st.tfx.cbuffer_slot && (!scopes || !scopes(st.which, reg)))
@@ -2130,7 +2154,7 @@ void GameLighting::prepare_frame(Gpu& gpu, const GBuffer& gb, const LightingPara
 
 void GameLighting::render(Gpu& gpu, ID3D12GraphicsCommandList* cl, GBuffer& gb, const ViewMatrices& vm,
                           const LightingParams& p, const TransparentFn& transparents, SunShadow* shadow, bool needs_light_grid,
-                          const DistortionFn& distortions) {
+                          const DistortionFn& distortions, const OpaqueFxFn& opaque_fx) {
     if (!ready()) throw std::runtime_error("Original game lighting is unavailable");
     if (p.entity_preview)
         ext_.note_estimate("entity preview: orbit_goliath_013b room probe near the origin",
@@ -2161,6 +2185,7 @@ void GameLighting::render(Gpu& gpu, ID3D12GraphicsCommandList* cl, GBuffer& gb, 
     const bool post = p.post && post_ready();
     if (!post) final_combine_.validate(ext_, scopes);
     if (atmosphere) sky_.validate(ext_, scopes);
+    if (opaque_fx) opaque_fx(cl);
     // The complete pass graph (atmosphere, lighting volumes, exposure, grading and temporal
     // histories) is not yet decoded. Its outputs must be supplied by their real producers.
     // Transparent parts (render stage 8: the sky objects, glass ...) are drawn over the sky into the

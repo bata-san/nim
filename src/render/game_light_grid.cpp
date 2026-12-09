@@ -11,7 +11,7 @@ constexpr auto kRead = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOUR
 constexpr auto kWrite = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
 constexpr uint32_t kX = 16, kY = 16, kZ = 8, kCascades = 6, kSlices = 1 + kZ * kCascades;
 constexpr float kCell = 2;
-constexpr uint8_t kSampling = 68;
+
 
 ComPtr<ID3D12Resource> volume(Gpu& gpu, uint32_t w, DXGI_FORMAT format) {
     D3D12_RESOURCE_DESC desc{};
@@ -75,12 +75,35 @@ void GameLighting::release_light_grid(Gpu& gpu) {
     grid_ready_ = false;
 }
 
+std::array<float4, 16> light_grid_scope(V3 eye, bool preview) {
+    const float cell = preview ? 0.5f : kCell;
+    const float4 center = preview ? float4{} : float4{std::floor(eye.x / kCell) * kCell, std::floor(eye.y / kCell) * kCell,
+                        std::floor(eye.z / kCell) * kCell, 0};
+    // The grid scope's constants are laid out by 80A740DC. The shaders used here never read
+    // register 12 (the undecoded operation on the cascade count).
+    std::array<float4, 16> cb{};
+    cb[0] = cb[1] = center;
+    cb[2] = {float(kX), float(kY), float(kZ), 0};
+    cb[3] = {kX * 0.5f, kY * 0.5f, kZ * 0.5f, 0};
+    cb[4] = {float(kX), float(kY), float(kSlices), 0};
+    cb[5] = {kX + 0.5f, kY + 0.5f, kSlices + 0.5f, 0};
+    cb[6] = {cell, cell, cell, 0};
+    cb[7][0] = cell;
+    cb[8][0] = float(kCascades);
+    cb[9][0] = 1;
+    cb[10][0] = std::min({kX, kY, kZ}) * 0.5f;
+    cb[13][0] = -1;
+    cb[15] = {1, 1, 0, 0}; // full grid weight at visible depths, with no object samples in slice zero
+
+    return cb;
+}
+
 void GameLighting::render_light_grid(Gpu& gpu, ID3D12GraphicsCommandList* cl, const ViewMatrices& vm,
                                      const ScopeBufferFn& scopes, bool sky, bool overhead, const CubemapVolume* preview,
                                      const SunShadow* shadow) {
-    const float cell = preview ? 0.5f : kCell;
-    const float4 center = preview ? float4{} : float4{std::floor(vm.eye.x / kCell) * kCell, std::floor(vm.eye.y / kCell) * kCell,
-                        std::floor(vm.eye.z / kCell) * kCell, 0};
+    auto cb = light_grid_scope(vm.eye, bool(preview));
+    const auto center = cb[0];
+    const float cell = cb[7][0];
     // The map's cubemap volumes are applied to the grid as the deferred pass applies them to the
     // screen: largest first, each blending the cells inside its box toward its own probe by its face
     // weights (the CS reads the cell, lerps, writes it back). Only volumes near the grid centre are
@@ -110,28 +133,13 @@ void GameLighting::render_light_grid(Gpu& gpu, ID3D12GraphicsCommandList* cl, co
     if (!grid_clear_heap_ || (sky && !hemi_inputs_) || (!sky && probes.empty() && !rebuild_lights)) return;
     const float4 cover_scale = overhead ? overhead_scale_ : float4{};
     const float4 cover_offset = overhead ? overhead_offset_ : float4{};
+    const uint8_t kSampling = direct_resources_ ? 67 : 68;
     const auto& channels = ext_.channels;
     const std::array key{center, cover_scale, cover_offset,
                          float4{float(overhead_items_), float(overhead), channels.at(0x85)[0], channels.at(0x86)[0]},
                          float4{float(probes.size()), float(cubemaps_.size()), float(lights_.size()), rebuild_lights ? 1.0f : 0.0f},
                          float4{},
                          channels.at(0x54), channels.at(0xB7), channels.at(0x8C), channels.at(0x83)};
-
-    // The grid scope's constants are laid out by 80A740DC. The shaders used here never read
-    // register 12 (the undecoded operation on the cascade count).
-    std::array<float4, 16> cb{};
-    cb[0] = cb[1] = center;
-    cb[2] = {float(kX), float(kY), float(kZ), 0};
-    cb[3] = {kX * 0.5f, kY * 0.5f, kZ * 0.5f, 0};
-    cb[4] = {float(kX), float(kY), float(kSlices), 0};
-    cb[5] = {kX + 0.5f, kY + 0.5f, kSlices + 0.5f, 0};
-    cb[6] = {cell, cell, cell, 0};
-    cb[7][0] = cell;
-    cb[8][0] = float(kCascades);
-    cb[9][0] = 1;
-    cb[10][0] = std::min({kX, kY, kZ}) * 0.5f;
-    cb[13][0] = -1;
-    cb[15] = {1, 1, 0, 0}; // full grid weight at visible depths, with no object samples in slice zero
 
     if (grid_key_ != key) {
         grid_key_.reset();

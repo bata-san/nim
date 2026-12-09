@@ -27,6 +27,7 @@ public:
     void set_active_event(uint64_t event);
     size_t event_count(uint64_t event) const;
     bool loaded() const { return !emitters_.empty(); }
+    bool has_opaque() const { return has_opaque_; }
     bool has_emitters_near(V3 eye) const;
 
     // Steps the emitters within `radius` of the eye by `dt` seconds (an emitter coming into range
@@ -34,7 +35,7 @@ public:
     // against the G-buffer depth (DEPTH_READ). Call from GameLighting's transparent callback,
     // after the scene's own transparents: `inputs` are that frame's externs.
     void render(Gpu& gpu, ID3D12GraphicsCommandList* cl, GBuffer& gb, D3D12_CPU_DESCRIPTOR_HANDLE hdr, const ViewMatrices& vm,
-                const ExternStore& inputs, float dt);
+                const ExternStore& inputs, float dt, bool opaque_pass = false);
 
     float radius = 100;  // viewer choice: emitters farther than this are not simulated (60 fps budget, §3.35)
     float draw_strength = 1;  // multiplier on the original particle draw-fade input
@@ -73,8 +74,11 @@ private:
     std::vector<Emitter> emitters_;
     std::unique_ptr<ExternStore> ext_;
     bool ext_initialized_ = false;
+    bool has_opaque_ = false, prepared_ = false;
+    std::vector<uint32_t> visible_;
     uint64_t active_event_ = 0;
-    ComPtr<ID3D12Resource> state_[2], history_, instances_, object_constants_;
+    ComPtr<ID3D12Resource> state_[2], collision_state_, history_, instances_, object_constants_;
+    uint8_t particle_compute_extern_ = 83;
     uint32_t parity_ = 0;  // state_[parity_] holds the current particles
     uint32_t total_ = 0, state_total_ = 0, instance_total_ = 0;  // slots / pool float4s
     size_t active_ = 0;

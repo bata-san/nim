@@ -177,6 +177,7 @@ void write_game_srv(ID3D12Device* device, const ExternStore::Tex& view, BindingK
 
 // Shared view inputs for model materials and the deferred lighting passes.
 void fill_view_externs(ExternStore& ext, uint32_t width, uint32_t height, const ViewMatrices& vm);
+std::array<float4, 16> light_grid_scope(V3 eye, bool preview);
 // cb11[19..20] of the relighting cubemap variants and the probe alpha exponent cb11[15].z, by the
 // D2 engine's formula (see game_lighting.cpp). Channels: 0x8B, 0x8A, 0x89, 0x08, 0x09, 0x64.
 struct CubemapRelightingInputs {
@@ -298,6 +299,7 @@ public:
 
 private:
     struct Stage {
+        std::map<uint8_t, std::pair<float4, uint16_t>> atlases;
         std::map<uint32_t, uint32_t> heap_samplers;
         std::map<uint32_t, ComPtr<ID3D12Resource>> heap_textures;
         ShaderStage which = ShaderStage::Vertex;
@@ -313,6 +315,7 @@ private:
         int table_param = -1, uav_table_param = -1;
         std::vector<float4> constants;
     };
+    static void evaluate_stage(const Stage& stage, const TechniqueStage& tfx, std::span<float4> cb, const TfxEnvironment& env);
     struct Geometry {
         const Technique* materials;
         const D3D12_VERTEX_BUFFER_VIEW* vbv;
@@ -374,12 +377,13 @@ public:
     // `transparents` runs after the shading pass with the HDR target's RTV (the G-buffer depth is
     // then in DEPTH_READ, bound through gb.dsv_ro).
     using TransparentFn = std::function<void(ID3D12GraphicsCommandList*, D3D12_CPU_DESCRIPTOR_HANDLE hdr)>;
+    using OpaqueFxFn = std::function<void(ID3D12GraphicsCommandList*)>;
     using DistortionFn = std::function<void(ID3D12GraphicsCommandList*, uint32_t, uint32_t)>;
     // `shadow`: a sun shadow map rendered this frame (StaticMeshScene::render_shadow), resolved
     // into the shading pass's sun shadow mask; without one the mask is white (unshadowed).
     void render(Gpu& gpu, ID3D12GraphicsCommandList* cl, GBuffer& gb, const ViewMatrices& vm, const LightingParams& p,
                 const TransparentFn& transparents = {}, SunShadow* shadow = nullptr, bool needs_light_grid = true,
-                const DistortionFn& distortions = {});
+                const DistortionFn& distortions = {}, const OpaqueFxFn& opaque_fx = {});
     void release(Gpu& gpu);
 
     // A map's local lights (load_map_lights), drawn each frame with their own lighting-apply

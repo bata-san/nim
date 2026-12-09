@@ -13,7 +13,7 @@ namespace nim {
 
 // Extern blocks of the particle techniques (TFX extern ids; mida's TfxExtern order).
 namespace {
-constexpr uint8_t kGeneric = 26, kParticle = 27, kParticleCompute = 83;
+constexpr uint8_t kGeneric = 26, kParticle = 27;
 // Definition record counts are also used by the original shaders to advance each record.
 constexpr uint32_t kMaxStateFloat4s = 32;
 constexpr uint32_t kHistoryFloat4s = 3;   // per particle: the previous frame, for the draw's motion
@@ -37,7 +37,7 @@ struct ParticleScene::System {
     ParticleSystem def;
     GamePipeline init, update, instance, draw;
     uint32_t instance_float4s = 0;  // the draw VS's per-instance TEXCOORD inputs
-    bool screen_collision = false;
+    bool screen_collision = false, collision_output = false, opaque = false;
     // Mesh particles: the dynamic model drawn per particle and its rigid_model decode (c4 position
     // scale, c5 offset, c6 texcoord scale / offset).
     ComPtr<ID3D12Resource> mesh_vb, mesh_ib;
@@ -78,9 +78,12 @@ bool ParticleScene::has_emitters_near(V3 eye) const {
 
 void ParticleScene::release(Gpu&) {
     active_event_ = 0;
+    has_opaque_ = prepared_ = false;
+    visible_.clear();
     systems_.clear();
     emitters_.clear();
     for (auto& s : state_) s.Reset();
+    collision_state_.Reset();
     history_.Reset();
     instances_.Reset();
     object_constants_.Reset();
@@ -94,6 +97,7 @@ void ParticleScene::release(Gpu&) {
 void ParticleScene::load(PackageManager& pm, Gpu& gpu, std::span<const MapParticle> placements) {
     release(gpu);
     ext_ = std::make_unique<ExternStore>();
+    particle_compute_extern_ = uses_direct_tfx(pm) ? 82 : 83;
     ext_initialized_ = false;
     const RenderGlobals globals = load_render_globals(pm);
     view_scope_ = std::make_unique<Scope>(load_scope(pm, globals.scope("view")));
@@ -138,17 +142,43 @@ void ParticleScene::load(PackageManager& pm, Gpu& gpu, std::span<const MapPartic
                 s->init.load(pm, gpu, s->def.init, {}, cs);
                 s->update.load(pm, gpu, s->def.update, {}, cs);
                 const auto update = load_technique(pm, s->def.update);
-                const auto program = disassemble_tfx(update.stage(ShaderStage::Compute).bytecode);
-                s->screen_collision = program.contains("push_extern_texview 03 16") && program.contains("push_extern_texview 03 13") &&
+                const auto& stage = update.stage(ShaderStage::Compute);
+                const auto legacy = inspect_tfx_bindings(stage.bytecode);
+                const auto reads_deferred = [&](uint8_t offset) {
+                    return std::ranges::any_of(legacy.extern_textures, [&](const auto& texture) {
+                        return texture.extern_id == ext::Deferred && texture.offset == offset;
+                    }) || std::ranges::any_of(stage.heap_writes, [&](const auto& write) {
+                        return write.kind == TfxHeapKind::Texture && write.external &&
+                            write.extern_id == ext::Deferred && write.offset == offset;
+                    });
+                };
+                s->collision_output = std::ranges::any_of(stage.heap_writes, [&](const auto& write) {
+                    return write.kind == TfxHeapKind::Uav && write.external &&
+                        write.extern_id == particle_compute_extern_ && write.offset == 0x1A;
+                });
+                s->screen_collision = reads_deferred(0x16) && reads_deferred(0x13) &&
                                       s->update.binds_shared_cbuffer(ShaderStage::Compute, 12);
                 s->instance.load(pm, gpu, s->def.instance, {}, cs);
                 const Technique draw = load_technique(pm, s->def.draw);
                 GamePipeline::Options d;
                 d.rtv_format = DXGI_FORMAT_R16G16B16A16_FLOAT;
                 d.blend_state = draw.blend_state();
-                if (d.blend_state < 0) throw std::runtime_error(std::format("{}: draw has no blend state", s->def.draw.str()));
-                d.depth_func = D3D12_COMPARISON_FUNC_GREATER_EQUAL;  // reversed depth, read only
-                d.additional_rtv_formats = {DXGI_FORMAT_UNKNOWN, DXGI_FORMAT_UNKNOWN, DXGI_FORMAT_UNKNOWN, GBuffer::kFormats[3]};
+                if (d.blend_state < 0) {
+                    uint32_t targets = 0;
+                    const auto pixel = load_shader_bytecode(pm, draw.stage(ShaderStage::Pixel).shader);
+                    for (const auto& output : shader_outputs(pixel))
+                        if (_stricmp(output.semantic.c_str(), "SV_Target") == 0 && !output.never_written && output.index < 8)
+                            targets |= 1u << output.index;
+                    if (targets != 0xF)
+                        throw std::runtime_error(std::format("{}: unrecognized unblended particle draw targets {:X}", s->def.draw.str(), targets));
+                    s->opaque = true;
+                    d.rtv_format = GBuffer::kFormats[0];
+                    d.additional_rtv_formats.assign(GBuffer::kFormats + 1, GBuffer::kFormats + 4);
+                    d.depth_write = true;
+                } else {
+                    d.additional_rtv_formats = {DXGI_FORMAT_UNKNOWN, DXGI_FORMAT_UNKNOWN, DXGI_FORMAT_UNKNOWN, GBuffer::kFormats[3]};
+                }
+                d.depth_func = D3D12_COMPARISON_FUNC_GREATER_EQUAL;
                 uint32_t mesh_inputs = 0;
                 for (const auto& in : shader_inputs(load_shader_bytecode(pm, draw.stage(ShaderStage::Vertex).shader))) {
                     if (_stricmp(in.semantic.c_str(), "TEXCOORD") == 0) s->instance_float4s = std::max(s->instance_float4s, in.index + 1);
@@ -203,6 +233,7 @@ void ParticleScene::load(PackageManager& pm, Gpu& gpu, std::span<const MapPartic
                 s->draw.load(pm, gpu, s->def.draw, {}, d);
                 s->instance_float4s = s->def.instance_float4s;
                 it->second = int(systems_.size());
+                has_opaque_ |= s->opaque;
                 systems_.push_back(std::move(s));
             } catch (const std::exception& ex) {
                 notes_.push_back(std::format("particle system {}: {}", p.system.str(), ex.what()));
@@ -245,6 +276,8 @@ void ParticleScene::load(PackageManager& pm, Gpu& gpu, std::span<const MapPartic
     };
     state_[0] = uav_buffer(state_total_);
     state_[1] = uav_buffer(state_total_);
+    if (std::ranges::any_of(systems_, [](const auto& system) { return system->collision_output; }))
+        collision_state_ = uav_buffer(state_total_);
     history_ = uav_buffer(n * kHistoryFloat4s);
     instances_ = uav_buffer(instance_total_);
     // Zero the pools: a slot spawned in the last step has no history record until the next update,
@@ -290,9 +323,13 @@ void ParticleScene::step(Gpu& gpu, ID3D12GraphicsCommandList* cl, const std::vec
     ID3D12Resource* dst = state_[1 - parity_].Get();
     Gpu::barrier(cl, src, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     const uint32_t state_elements = state_total_;
-    ext.set_texture(kParticleCompute, 0x00, src, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, state_elements);
-    ext.set_texture(kParticleCompute, 0xC8, dst, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, state_elements);
-    ext.set_texture(kParticleCompute, 0xD8, history_.Get(), DXGI_FORMAT_R32G32B32A32_FLOAT, 0, total_ * kHistoryFloat4s);
+    ext.set_texture(particle_compute_extern_, 0x00, src, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, state_elements);
+    ext.set_texture(particle_compute_extern_, 0xC8, dst, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, state_elements);
+    if (collision_state_) {
+        // The collision CS writes an alternate state at the same indices as its primary output.
+        ext.set_texture(particle_compute_extern_, 0xD0, collision_state_.Get(), DXGI_FORMAT_R32G32B32A32_FLOAT, 0, state_elements);
+    }
+    ext.set_texture(particle_compute_extern_, 0xD8, history_.Get(), DXGI_FORMAT_R32G32B32A32_FLOAT, 0, total_ * kHistoryFloat4s);
     GamePipeline::VolumeBatch update_batch, init_batch;
     std::vector<uint32_t> spawns(list.size());
     for (size_t k = 0; k < list.size(); ++k) {
@@ -306,9 +343,9 @@ void ParticleScene::step(Gpu& gpu, ID3D12GraphicsCommandList* cl, const std::vec
         if (!used) continue;
         ext.set(kParticle, 0x14C, dt);
         ext.set(kParticle, 0x154, 0.0f);  // history index base
-        ext.set(kParticleCompute, 0x110, float(used));
-        ext.set(kParticleCompute, 0xF0, float4{float(e.state_base), 0, float(e.state_base), 0});
-        ext.set(kParticleCompute, 0x134, float(e.offset * kHistoryFloat4s));
+        ext.set(particle_compute_extern_, 0x110, float(used));
+        ext.set(particle_compute_extern_, 0xF0, float4{float(e.state_base), 0, float(e.state_base), 0});
+        ext.set(particle_compute_extern_, 0x134, float(e.offset * kHistoryFloat4s));
         const auto local_view = collision_views[list[k]];
         guard(s, [&] {
             if (local_view) {
@@ -330,8 +367,8 @@ void ParticleScene::step(Gpu& gpu, ID3D12GraphicsCommandList* cl, const std::vec
             ext.set(kParticle, 0x150, float(e.spawned));  // particle id base
             ext.set(kParticle, 0x15C, float(e.seed));
             ext.set(kParticle, 0x160, 0.0f);  // transform index into particle_transforms
-            ext.set(kParticleCompute, 0x110, float(run));
-            ext.set(kParticleCompute, 0xF0, float4{0, 0, float(e.state_base + e.head * s.def.state_float4s), 0});
+            ext.set(particle_compute_extern_, 0x110, float(run));
+            ext.set(particle_compute_extern_, 0xF0, float4{0, 0, float(e.state_base + e.head * s.def.state_float4s), 0});
             guard(s, [&] { s.init.dispatch_batch(gpu, cl, ext, scopes, (run + kGroup - 1) / kGroup, init_batch); });
             e.head = (e.head + run) % e.capacity;
             e.spawned += run;
@@ -341,28 +378,36 @@ void ParticleScene::step(Gpu& gpu, ID3D12GraphicsCommandList* cl, const std::vec
     Gpu::barrier(cl, src, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     uav_barrier(cl, dst);
     uav_barrier(cl, history_.Get());
+    if (collision_state_) uav_barrier(cl, collision_state_.Get());
     parity_ = 1 - parity_;
 }
 
 void ParticleScene::render(Gpu& gpu, ID3D12GraphicsCommandList* cl, GBuffer& gb, D3D12_CPU_DESCRIPTOR_HANDLE hdr,
-                           const ViewMatrices& vm, const ExternStore& inputs, float dt) {
+                           const ViewMatrices& vm, const ExternStore& inputs, float dt, bool opaque_pass) {
     if (emitters_.empty()) return;
+    const bool simulate = opaque_pass || !prepared_;
+    prepared_ = opaque_pass;
     ExternStore& ext = *ext_;
     // Copy only the blocks particle shaders read (10 KB vs copying the full 1 MB ExternStore).
     for (uint8_t block : {ext::Frame, ext::View, ext::Deferred, ext::Atmosphere, ext::Transparent, ext::GlobalLighting,
-                          ext::ShadowMask, uint8_t(80), uint8_t(81), uint8_t(82)})
+                          ext::ShadowMask, uint8_t(particle_compute_extern_ - 3), uint8_t(particle_compute_extern_ - 2), uint8_t(particle_compute_extern_ - 1)})
         ext.copy_block_from(block, inputs);
     ext.channels = inputs.channels;
     ext.channel_ids = inputs.channel_ids;
     ext.world_channels = inputs.world_channels;
     if (inputs.has_frame_constants()) ext.set_frame_constants(inputs.frame_constants());
+    const uint8_t rain = particle_compute_extern_ - 3;
+    if (!ext.zero_policy(rain)) ext.zero_when_missing(rain, "rain occlusion without a map producer: zero");
+    if (opaque_pass)
+        ext.zero_when_missing(ext::Transparent, "transparent lighting is produced after the opaque FX pass");
+
     dt = std::clamp(std::isfinite(dt) ? dt : 0.0f, 0.0f, 0.1f);
 
     // Engine values of the particle blocks that no file holds (initialized once per load).
     if (!ext_initialized_) {
         ext_initialized_ = true;
         ext.zero_when_missing(kParticle, "particle block values with no producer found (emitter parameters): zero");
-        ext.zero_when_missing(kParticleCompute, "particle compute values with no producer found: zero");
+        ext.zero_when_missing(particle_compute_extern_, "particle compute values with no producer found: zero");
         ext.zero_when_missing(kGeneric, "generic block values with no producer found: zero");
         for (uint32_t o = 0; o < 0x100; o += 16)
             ext.estimate(kGeneric, o, float4{1, 1, 1, 1},
@@ -381,7 +426,7 @@ void ParticleScene::render(Gpu& gpu, ID3D12GraphicsCommandList* cl, GBuffer& gb,
         if (gated_)
             ext.note_estimate(std::format("{} particle placements of exfil devices not run: exfil_activation_progress = 0", gated_),
                               "their component's sequence reads exfil_activation_progress; no activation state was supplied, so the device is inactive");
-        ext.note_estimate("particle spawn rate = definition +0x134 per second, life = definition +0x128",
+        ext.note_estimate("particle spawn rate and lifetime from the authored definition",
                           "the FX expression program of the definition (808081EF) is not decoded");
         ext.note_estimate("particle_transforms / particle_location_metadata: identity emitter frame",
                           "engine-filled scopes; the emitter's placement goes through rigid_model instead");
@@ -409,7 +454,18 @@ void ParticleScene::render(Gpu& gpu, ID3D12GraphicsCommandList* cl, GBuffer& gb,
     D3D12_GPU_VIRTUAL_ADDRESS object_cb = 0;
     auto scope_of = [&](const Scope& scope, ShaderStage stage) {
         const ScopeStage ss = stage == ShaderStage::Compute ? ScopeStage::Pixel : scope_stage(stage);
-        return upload(evaluate_scope(scope, ss, ext));
+        auto values = evaluate_scope(scope, ss, ext);
+        for (const auto& write : scope.stages[size_t(ss)].heap_writes) {
+            if (!write.external) throw std::runtime_error("FX shared scope has an unresolved authored view");
+            const uint32_t offset = uint32_t(write.offset) * 8;
+            const auto view = ext.texture(write.extern_id, offset);
+            if (!view.resource && !ext.estimate_null_texture(write.extern_id, offset) &&
+                !(opaque_pass && write.extern_id == ext::Transparent))
+                throw std::runtime_error(std::format("FX shared scope {}: missing extern {} +{:X}", scope.name, write.extern_id, offset));
+            if (write.reg >= values.size()) values.resize(size_t(write.reg) + 1);
+            values[write.reg][0] = std::bit_cast<float>(game_resource_index(gpu, view, game_heap_kind(view, write.view_type, false)));
+        }
+        return upload(values);
     };
     ScopeBufferFn scopes = [&](ShaderStage stage, uint32_t reg) -> D3D12_GPU_VIRTUAL_ADDRESS {
         if (reg == 1) return object_cb;
@@ -425,7 +481,8 @@ void ParticleScene::render(Gpu& gpu, ID3D12GraphicsCommandList* cl, GBuffer& gb,
         } else if (reg == 12) a = scope_of(*view_scope_, stage);
         else if (reg == 2) a = scope_of(*transparent_scope_, stage);
         else if (reg == 3) {
-            if (inputs.has_scope_constants(scope_stage_key, 3)) a = upload(inputs.scope_constants(scope_stage_key, 3));
+            if (opaque_pass) a = upload(light_grid_scope(vm.eye, false));
+            else if (inputs.has_scope_constants(scope_stage_key, 3)) a = upload(inputs.scope_constants(scope_stage_key, 3));
             else a = scope_of(*grid_scope_, stage);
         } else if (reg == 8) {
             if (inputs.has_scope_constants(scope_stage_key, 8)) a = upload(inputs.scope_constants(scope_stage_key, 8));
@@ -434,121 +491,136 @@ void ParticleScene::render(Gpu& gpu, ID3D12GraphicsCommandList* cl, GBuffer& gb,
         return cache[key] = a;
     };
 
-    // Which emitters run this frame; frustum-cull emitters (generous 18 m radius) so off-screen
-    // emitters beyond 24 m skip simulation, instancing, and draw calls.
-    std::array<float4, 6> planes{};
-    {
-        auto row = [&](int r) {
-            return float4{vm.vp_abs.c[0][r], vm.vp_abs.c[1][r], vm.vp_abs.c[2][r], vm.vp_abs.c[3][r]};
+    auto& visible = visible_;
+    if (simulate) {
+        visible.clear();
+        // Which emitters run this frame; frustum-cull emitters (generous 18 m radius) so off-screen
+        // emitters beyond 24 m skip simulation, instancing, and draw calls.
+        std::array<float4, 6> planes{};
+        {
+            auto row = [&](int r) {
+                return float4{vm.vp_abs.c[0][r], vm.vp_abs.c[1][r], vm.vp_abs.c[2][r], vm.vp_abs.c[3][r]};
+            };
+            auto norm = [](float4 p) {
+                const float l = std::sqrt(p[0] * p[0] + p[1] * p[1] + p[2] * p[2]);
+                return l > 1e-8f ? float4{p[0] / l, p[1] / l, p[2] / l, p[3] / l} : float4{};
+            };
+            const float4 r0 = row(0), r1 = row(1), r2 = row(2), r3 = row(3);
+            planes[0] = norm({r3[0] + r0[0], r3[1] + r0[1], r3[2] + r0[2], r3[3] + r0[3]});
+            planes[1] = norm({r3[0] - r0[0], r3[1] - r0[1], r3[2] - r0[2], r3[3] - r0[3]});
+            planes[2] = norm({r3[0] + r1[0], r3[1] + r1[1], r3[2] + r1[2], r3[3] + r1[3]});
+            planes[3] = norm({r3[0] - r1[0], r3[1] - r1[1], r3[2] - r1[2], r3[3] - r1[3]});
+            planes[4] = norm({r2[0], r2[1], r2[2], r2[3]});
+            planes[5] = norm({r3[0] - r2[0], r3[1] - r2[1], r3[2] - r2[2], r3[3] - r2[3]});
+        }
+        auto in_frustum = [&](const V3& p, float r) {
+            if (vm.ortho) return true;
+            for (const auto& pl : planes)
+                if (pl[0] * p.x + pl[1] * p.y + pl[2] * p.z + pl[3] < -r) return false;
+            return true;
         };
-        auto norm = [](float4 p) {
-            const float l = std::sqrt(p[0] * p[0] + p[1] * p[1] + p[2] * p[2]);
-            return l > 1e-8f ? float4{p[0] / l, p[1] / l, p[2] / l, p[3] / l} : float4{};
-        };
-        const float4 r0 = row(0), r1 = row(1), r2 = row(2), r3 = row(3);
-        planes[0] = norm({r3[0] + r0[0], r3[1] + r0[1], r3[2] + r0[2], r3[3] + r0[3]});
-        planes[1] = norm({r3[0] - r0[0], r3[1] - r0[1], r3[2] - r0[2], r3[3] - r0[3]});
-        planes[2] = norm({r3[0] + r1[0], r3[1] + r1[1], r3[2] + r1[2], r3[3] + r1[3]});
-        planes[3] = norm({r3[0] - r1[0], r3[1] - r1[1], r3[2] - r1[2], r3[3] - r1[3]});
-        planes[4] = norm({r2[0], r2[1], r2[2], r2[3]});
-        planes[5] = norm({r3[0] - r2[0], r3[1] - r2[1], r3[2] - r2[2], r3[3] - r2[3]});
-    }
-    auto in_frustum = [&](const V3& p, float r) {
-        if (vm.ortho) return true;
-        for (const auto& pl : planes)
-            if (pl[0] * p.x + pl[1] * p.y + pl[2] * p.z + pl[3] < -r) return false;
-        return true;
-    };
-    std::vector<uint32_t> live, warm, visible;
-    for (uint32_t i = 0; i < emitters_.size(); ++i) {
-        Emitter& e = emitters_[i];
-        if (systems_[e.system]->failed || (e.event && e.event != active_event_)) continue;
-        const V3 d{e.position.x - vm.eye.x, e.position.y - vm.eye.y, e.position.z - vm.eye.z};
-        const float d2 = d.x * d.x + d.y * d.y + d.z * d.z;
-        const bool in_range = d2 <= radius * radius;
-        if (!in_range) {
-            e.active = false;
-            continue;
-        }
-        const bool vis = in_frustum(e.position, 18.0f);
-        if (!vis && d2 > 24.0f * 24.0f) continue;
-        if (!e.active) {
-            e.active = true;
-            e.head = 0;
-            e.spawned = 0;
-            e.carry = 0;
-            e.warm_steps = e.event ? 0 : kWarmSteps;
-        }
-        if (e.warm_steps) warm.push_back(i);
-        live.push_back(i);
-        if (vis) visible.push_back(i);
-    }
-    active_ = live.size();
-    if (live.empty()) return;
-    const auto system_of = [&](uint32_t i) { return emitters_[i].system; };
-    std::ranges::sort(live, {}, system_of);
-    std::ranges::sort(warm, {}, system_of);
-    std::ranges::sort(visible, {}, system_of);
-    // Collision CS projects its stored emitter-local positions directly with b12[0..3].
-    // Draw VS has a separate rigid_model stage and continues to receive the normal view.
-    std::vector<D3D12_GPU_VIRTUAL_ADDRESS> collision_views(emitters_.size());
-    std::vector<float4> collision_constants;
-    for (uint32_t i : live) {
-        const auto& e = emitters_[i];
-        if (!systems_[e.system]->screen_collision) continue;
-        if (collision_constants.empty()) {
-            ext.note_estimate("particle collision View b12: emitter-local projection and camera position",
-                              "the update shader projects the stored local position directly against map depth");
-            collision_constants = evaluate_scope(*view_scope_, ScopeStage::Pixel, ext);
-            if (collision_constants.size() < 8) break;
-        }
-        const auto& p = e.rows;
-        M4 world;
-        world.c[0] = {p[0], p[4], p[8], 0};
-        world.c[1] = {p[1], p[5], p[9], 0};
-        world.c[2] = {p[2], p[6], p[10], 0};
-        world.c[3] = {p[3], p[7], p[11], 1};
-        const auto local_to_clip = mul(vm.vp_abs, world);
-        std::copy(std::begin(local_to_clip.c), std::end(local_to_clip.c), collision_constants.begin());
-        const V3 eye_offset = vm.eye - e.position;
-        for (size_t axis = 0; axis < 3; ++axis) {
-            const V3 x{world.c[axis][0], world.c[axis][1], world.c[axis][2]};
-            collision_constants[7][axis] = dot(eye_offset, x) / std::max(dot(x, x), 1e-8f);
-        }
-        collision_views[i] = upload(collision_constants);
-    }
-    // Warm only new emitters. Each pair returns to the original buffer parity.
-    std::vector<float> dts;
-    for (uint32_t pair = 0; dt > 0 && pair < kWarmStepsPerFrame / 2 && !warm.empty(); ++pair) {
-        dts.clear();
-        for (uint32_t i : warm) {
+        std::vector<uint32_t> live, warm;
+        for (uint32_t i = 0; i < emitters_.size(); ++i) {
             Emitter& e = emitters_[i];
-            e.warm_steps -= 2;
-            dts.push_back(systems_[e.system]->def.lifetime / float(kWarmSteps));
+            if (systems_[e.system]->failed || (e.event && e.event != active_event_)) continue;
+            const V3 d{e.position.x - vm.eye.x, e.position.y - vm.eye.y, e.position.z - vm.eye.z};
+            const float d2 = d.x * d.x + d.y * d.y + d.z * d.z;
+            const bool in_range = d2 <= radius * radius;
+            if (!in_range) {
+                e.active = false;
+                continue;
+            }
+            const bool vis = in_frustum(e.position, 18.0f);
+            if (!vis && d2 > 24.0f * 24.0f) continue;
+            if (!e.active) {
+                e.active = true;
+                e.head = 0;
+                e.spawned = 0;
+                e.carry = 0;
+                e.warm_steps = e.event ? 0 : kWarmSteps;
+            }
+            if (e.warm_steps) warm.push_back(i);
+            live.push_back(i);
+            if (vis) visible.push_back(i);
         }
-        step(gpu, cl, warm, dts, scopes, collision_views);
-        step(gpu, cl, warm, dts, scopes, collision_views);
-        std::erase_if(warm, [&](uint32_t i) { return emitters_[i].warm_steps == 0; });
-    }
-    if (dt > 0) step(gpu, cl, live, std::vector<float>(live.size(), dt), scopes, collision_views);
+        active_ = live.size();
+        if (live.empty()) return;
+        const auto system_of = [&](uint32_t i) { return emitters_[i].system; };
+        std::ranges::sort(live, {}, system_of);
+        std::ranges::sort(warm, {}, system_of);
+        std::ranges::sort(visible, {}, system_of);
+        // Collision CS projects its stored emitter-local positions directly with b12[0..3].
+        // Draw VS has a separate rigid_model stage and continues to receive the normal view.
+        std::vector<D3D12_GPU_VIRTUAL_ADDRESS> collision_views(emitters_.size());
+        std::vector<float4> collision_constants;
+        for (uint32_t i : live) {
+            const auto& e = emitters_[i];
+            if (!systems_[e.system]->screen_collision) continue;
+            if (collision_constants.empty()) {
+                ext.note_estimate("particle collision View b12: emitter-local projection and camera position",
+                                  "the update shader projects the stored local position directly against map depth");
+                collision_constants = evaluate_scope(*view_scope_, ScopeStage::Pixel, ext);
+                if (collision_constants.size() < 8) break;
+            }
+            const auto& p = e.rows;
+            M4 world;
+            world.c[0] = {p[0], p[4], p[8], 0};
+            world.c[1] = {p[1], p[5], p[9], 0};
+            world.c[2] = {p[2], p[6], p[10], 0};
+            world.c[3] = {p[3], p[7], p[11], 1};
+            const auto local_to_clip = mul(vm.vp_abs, world);
+            std::copy(std::begin(local_to_clip.c), std::end(local_to_clip.c), collision_constants.begin());
+            const V3 eye_offset = vm.eye - e.position;
+            for (size_t axis = 0; axis < 3; ++axis) {
+                const V3 x{world.c[axis][0], world.c[axis][1], world.c[axis][2]};
+                collision_constants[7][axis] = dot(eye_offset, x) / std::max(dot(x, x), 1e-8f);
+            }
+            collision_views[i] = upload(collision_constants);
+        }
+        const bool collision = opaque_pass && !collision_constants.empty();
+        if (collision) {
+            cl->OMSetRenderTargets(0, nullptr, FALSE, nullptr);
+            Gpu::barrier(cl, gb.depth.Get(), D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            Gpu::barrier(cl, gb.rt[1].Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        }
+        // Warm only new emitters. Each pair returns to the original buffer parity.
+        std::vector<float> dts;
+        for (uint32_t pair = 0; dt > 0 && pair < kWarmStepsPerFrame / 2 && !warm.empty(); ++pair) {
+            dts.clear();
+            for (uint32_t i : warm) {
+                Emitter& e = emitters_[i];
+                e.warm_steps -= 2;
+                dts.push_back(systems_[e.system]->def.lifetime / float(kWarmSteps));
+            }
+            step(gpu, cl, warm, dts, scopes, collision_views);
+            step(gpu, cl, warm, dts, scopes, collision_views);
+            std::erase_if(warm, [&](uint32_t i) { return emitters_[i].warm_steps == 0; });
+        }
+        if (dt > 0) step(gpu, cl, live, std::vector<float>(live.size(), dt), scopes, collision_views);
 
-    if (visible.empty() || draw_strength <= 0) return;
-    // Expand each visible emitter's particles into draw instances.
-    ID3D12Resource* cur = state_[parity_].Get();
-    Gpu::barrier(cl, cur, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-    ext.set_texture(kParticleCompute, 0x00, cur, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, state_total_);
-    ext.set_texture(kParticleCompute, 0xC8, instances_.Get(), DXGI_FORMAT_R32G32B32A32_FLOAT, 0, instance_total_);
-    GamePipeline::VolumeBatch instance_batch;
-    for (uint32_t i : visible) {
-        const Emitter& e = emitters_[i];
-        const uint32_t used = uint32_t(std::min<uint64_t>(e.spawned, e.capacity));
-        if (!used) continue;
-        ext.set(kParticleCompute, 0x110, float(used));
-        ext.set(kParticleCompute, 0xF0, float4{float(e.state_base), 0, float(e.instance_base), 0});
-        System& s = *systems_[e.system];
-        guard(s, [&] { s.instance.dispatch_batch(gpu, cl, ext, scopes, (used + kGroup - 1) / kGroup, instance_batch); });
+        if (collision) {
+            Gpu::barrier(cl, gb.rt[1].Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
+            Gpu::barrier(cl, gb.depth.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_DEPTH_WRITE);
+        }
+        if (visible.empty() || draw_strength <= 0) return;
+        // Expand each visible emitter's particles into draw instances.
+        ID3D12Resource* cur = state_[parity_].Get();
+        Gpu::barrier(cl, cur, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        ext.set_texture(particle_compute_extern_, 0x00, cur, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, state_total_);
+        ext.set_texture(particle_compute_extern_, 0xC8, instances_.Get(), DXGI_FORMAT_R32G32B32A32_FLOAT, 0, instance_total_);
+        GamePipeline::VolumeBatch instance_batch;
+        for (uint32_t i : visible) {
+            const Emitter& e = emitters_[i];
+            const uint32_t used = uint32_t(std::min<uint64_t>(e.spawned, e.capacity));
+            if (!used) continue;
+            ext.set(particle_compute_extern_, 0x110, float(used));
+            ext.set(particle_compute_extern_, 0xF0, float4{float(e.state_base), 0, float(e.instance_base), 0});
+            System& s = *systems_[e.system];
+            guard(s, [&] { s.instance.dispatch_batch(gpu, cl, ext, scopes, (used + kGroup - 1) / kGroup, instance_batch); });
+        }
+        Gpu::barrier(cl, cur, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     }
-    Gpu::barrier(cl, cur, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    if (visible.empty() || draw_strength <= 0) return;
     Gpu::barrier(cl, instances_.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER);
     Gpu::barrier(cl, history_.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
 
@@ -557,6 +629,7 @@ void ParticleScene::render(Gpu& gpu, ID3D12GraphicsCommandList* cl, GBuffer& gb,
     order.reserve(visible.size());
     for (uint32_t i : visible) {
         const Emitter& e = emitters_[i];
+        if (systems_[e.system]->opaque != opaque_pass) continue;
         const V3 d{e.position.x - vm.eye.x, e.position.y - vm.eye.y, e.position.z - vm.eye.z};
         order.push_back({-(d.x * d.x + d.y * d.y + d.z * d.z), i});
     }
@@ -565,9 +638,13 @@ void ParticleScene::render(Gpu& gpu, ID3D12GraphicsCommandList* cl, GBuffer& gb,
     const D3D12_RECT sc{0, 0, LONG(gb.width()), LONG(gb.height())};
     cl->RSSetViewports(1, &vp);
     cl->RSSetScissorRects(1, &sc);
-    Gpu::barrier(cl, gb.rt[3].Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
-    const D3D12_CPU_DESCRIPTOR_HANDLE targets[] = {hdr, gb.null_rtv, gb.null_rtv, gb.null_rtv, gb.rtv[3]};
-    cl->OMSetRenderTargets(5, targets, FALSE, &gb.dsv_ro);
+    if (opaque_pass) {
+        cl->OMSetRenderTargets(4, gb.rtv, FALSE, &gb.dsv);
+    } else {
+        Gpu::barrier(cl, gb.rt[3].Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
+        const D3D12_CPU_DESCRIPTOR_HANDLE targets[] = {hdr, gb.null_rtv, gb.null_rtv, gb.null_rtv, gb.rtv[3]};
+        cl->OMSetRenderTargets(5, targets, FALSE, &gb.dsv_ro);
+    }
     ext.set_texture(kParticle, 0x08, history_.Get(), DXGI_FORMAT_R32G32B32A32_FLOAT, 0, total_ * kHistoryFloat4s);
     ext.set_texture(kParticle, 0x10, history_.Get(), DXGI_FORMAT_R32G32B32A32_FLOAT, 0, total_ * kHistoryFloat4s);
     GamePipeline::VolumeBatch draw_batch;
@@ -594,7 +671,7 @@ void ParticleScene::render(Gpu& gpu, ID3D12GraphicsCommandList* cl, GBuffer& gb,
             guard(s, [&] { s.draw.draw_mesh_instances(gpu, cl, ext, scopes, s.mesh_vbv, s.mesh_ibv, s.mesh_indices, vbv, used, draw_batch); });
         else guard(s, [&] { s.draw.draw_instances(gpu, cl, ext, scopes, vbv, used, draw_batch); });
     }
-    Gpu::barrier(cl, gb.rt[3].Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+    if (!opaque_pass) Gpu::barrier(cl, gb.rt[3].Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
     Gpu::barrier(cl, instances_.Get(), D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     Gpu::barrier(cl, history_.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
 }

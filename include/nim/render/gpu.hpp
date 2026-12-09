@@ -5,6 +5,7 @@
 #include <dxgi1_6.h>
 #include <wrl/client.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <array>
 #include <deque>
@@ -119,7 +120,7 @@ public:
     uint32_t transient_descriptors(uint32_t n);
     // Immutable view tables can be shared by draws with identical resolved resources/views.
     // Entries belong to a fence-protected frame region, never an in-flight mutable table.
-    std::optional<uint32_t> find_transient_table(const std::vector<uint64_t>& key);
+    std::optional<uint32_t> find_transient_table(std::span<const uint64_t> key);
     void cache_transient_table(std::vector<uint64_t> key, uint32_t first, std::span<ID3D12Resource* const> resources);
     size_t transient_table_hits() const { return table_hits_; }
     size_t transient_table_count() const { return table_cache_[table_frame_].size(); }
@@ -189,7 +190,13 @@ private:
     size_t dynamic_offset_ = 0, dynamic_end_ = 0;
     uint32_t transient_first_ = 0, transient_offset_ = 0, transient_end_ = 0;
     struct CachedTable { uint32_t first; std::vector<ComPtr<ID3D12Resource>> resources; };
-    std::array<std::map<std::vector<uint64_t>, CachedTable>, kFramesInFlight> table_cache_;
+    struct TableKeyLess {
+        using is_transparent = void;
+        bool operator()(std::span<const uint64_t> a, std::span<const uint64_t> b) const {
+            return std::lexicographical_compare(a.begin(), a.end(), b.begin(), b.end());
+        }
+    };
+    std::array<std::map<std::vector<uint64_t>, CachedTable, TableKeyLess>, kFramesInFlight> table_cache_;
     uint32_t table_frame_ = 0;
     size_t table_hits_ = 0;
     uint32_t transient_per_frame_ = 1 << 17;  // a map frame with ~1300 lights uses ~16k

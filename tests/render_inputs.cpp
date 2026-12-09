@@ -110,7 +110,7 @@ int main() {
     const auto table0 = tables.transient_descriptors(12);
     tables.cache_transient_table(table_key, table0, {});
     check(tables.find_transient_table(table_key) == table0, "identical view table was not shared");
-    check(!tables.find_transient_table({12, 0, 3, 43}), "different view metadata aliased a table");
+    check(!tables.find_transient_table(std::array<uint64_t, 4>{12, 0, 3, 43}), "different view metadata aliased a table");
     tables.begin_frame(1);
     check(!tables.find_transient_table(table_key), "previous frame table leaked into new frame");
     const auto table1 = tables.transient_descriptors(12);

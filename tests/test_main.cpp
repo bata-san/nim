@@ -62,6 +62,12 @@ int main() {
         const std::vector<uint8_t> sequencer{0x42, 0, 0, 0x4C, 0};
         const std::vector<uint8_t> sequencer_values{0x42, 0, 0x4C, 0};
         CHECK(decode_heap_tfx(sequencer, true).values == sequencer_values);
+        const std::vector<uint8_t> atlas{0x69, 0x09, 0, 0x11, 0x6A, 0x0B, 0, 0, 0x53, 0xD0};
+        const std::vector<uint8_t> atlas_values{0x68, 0x09, 0x11, 0x69, 0x0B, 0, 0x53, 0xD0};
+        const std::vector<uint8_t> atlas_resources{9, 11};
+        const auto decoded_atlas = decode_heap_tfx(atlas);
+        CHECK(decoded_atlas.values == atlas_values);
+        CHECK(decoded_atlas.atlas_resources == atlas_resources);
         const std::vector<uint8_t> mixed{0x4D, 3, 0x13, 0x67, 0x4D, 3, 0x13, 0x59, 0x0A};
         const auto legacy = inspect_tfx_bindings(decode_heap_tfx(mixed).values);
         CHECK(legacy.extern_textures.size() == 1 && legacy.extern_textures.front().slot == 0x0A);

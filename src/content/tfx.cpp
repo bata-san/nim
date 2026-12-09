@@ -65,6 +65,7 @@ TechniqueStage read_core(PackageManager& pm, const TagReader& r, size_t core, bo
             auto program = decode_heap_tfx(st.bytecode);
             st.bytecode = std::move(program.values);
             st.heap_writes = std::move(program.writes);
+            st.atlas_resources = std::move(program.atlas_resources);
         } catch (...) {
             const auto direct_error = std::current_exception();
             if (!scope) {

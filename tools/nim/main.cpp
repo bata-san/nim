@@ -3244,7 +3244,10 @@ public:
                     scene.render_distortion(gpu, c, w, h, vm, game_lighting.externs());
                 };
                 game_lighting.render(gpu, cl, gb, vm, frame_light, transparents, shadow,
-                                     scene.has_visible_light_grid() || (fx && particles.has_emitters_near(vm.eye)), distortion);
+                                     scene.has_visible_light_grid() || (fx && particles.has_emitters_near(vm.eye)), distortion,
+                                     fx && particles.has_opaque() ? GameLighting::OpaqueFxFn([&](auto* c) {
+                                         particles.render(gpu, c, gb, {}, vm, game_lighting.externs(), light.delta_time, true);
+                                     }) : nullptr);
                 if (g_frame_generation_proxy && !map.streaming && map_scene && scene.loaded() && frame_generation_rect_valid)
                     g_frame_generation.tag(cl, gb, camera, vm, frame_generation_x, frame_generation_y);
             } else lighting.render(gpu, cl, gb, vm, light);

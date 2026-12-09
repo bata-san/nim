@@ -272,18 +272,13 @@ TfxHeapProgram decode_heap_tfx(std::span<const uint8_t> bc, bool sequencer) {
             i += 3;
             continue;
         }
-        if (op == 0x68 || op == 0x69) {
+        if (op >= 0x68 && op <= 0x6A) {
             need(4);
             const auto index = u16(i + 1);
             if (index > 255) throw std::runtime_error("Direct TFX texture operand exceeds value VM capacity");
+            if (op >= 0x69) out.atlas_resources.push_back(uint8_t(index));
             out.values.insert(out.values.end(), {uint8_t(op - 1), uint8_t(index), bc[i + 3]});
             i += 4;
-            continue;
-        }
-        if (op == 0x6A) {
-            need(3);
-            out.values.insert(out.values.end(), {0x69, bc[i + 1], bc[i + 2]});
-            i += 3;
             continue;
         }
         if (op == 0x63) {

@@ -38,6 +38,7 @@ struct TechniqueStage {
     std::vector<std::array<float, 4>> cbuffer_init;  // initial cbuffer contents the bytecode then patches
     std::vector<TagHash> samplers;
     std::vector<TfxHeapWrite> heap_writes;
+    std::vector<uint8_t> atlas_resources;
     std::vector<TagHash> heap_resources;
     bool direct = false;
     int32_t cbuffer_slot = -1;
