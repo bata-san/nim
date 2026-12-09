@@ -2160,6 +2160,51 @@ ParticleSystem load_particle_system(PackageManager& pm, TagHash tag) {
     return s;
 }
 
+ParticleExpressionProgram read_particle_expression_program(std::span<const uint8_t> definition) {
+    const TagReader tag(definition);
+    if (definition.size() < 0x140 || tag.u32_at(0x128) != 0x811C9DC5u)
+        throw std::runtime_error("Unknown particle expression definition layout");
+    ParticleExpressionProgram out;
+    const auto vector = [&](size_t offset, uint32_t type, size_t stride) {
+        if (!tag.u64_at(offset)) return TagReader::Vec{};
+        const auto values = tag.typed_vec_at(offset, type, stride);
+        if (!values) throw std::runtime_error(std::format("Invalid particle expression vector at {:X}", offset));
+        return *values;
+    };
+    const auto read_values = [&](size_t offset, auto& values) {
+        const auto vec = vector(offset, 0x80800090, 16);
+        for (size_t i = 0; i < vec.count; ++i) {
+            const size_t row = vec.data + i * 16;
+            values.push_back({tag.f32_at(row), tag.f32_at(row + 4), tag.f32_at(row + 8), tag.f32_at(row + 12)});
+        }
+    };
+    read_values(0x08, out.initial);
+    read_values(0x68, out.constants);
+    const auto channels = vector(0x110, 0x80800070, 4);
+    for (size_t i = 0; i < channels.count; ++i) out.channels.push_back(tag.u32_at(channels.data + i * 4));
+    const auto bytes = vector(0x58, 0x80800009, 1);
+    for (size_t ip = 0; ip < bytes.count;) {
+        ParticleExpressionInstruction ins{ip, tag.u8_at(bytes.data + ip)};
+        // Verified operand widths for this expression dialect. It uses different
+        // field operations from the material TFX VM.
+        switch (ins.opcode) {
+        case 0x02: case 0x03: case 0x0C: case 0x0D: case 0x0F: case 0x13:
+        case 0x28: case 0x2A: case 0x4B: case 0x59: case 0x5F: break;
+        case 0x29: case 0x4E: ins.operand_count = 1; break;
+        case 0x42: case 0x43: case 0x45: case 0x46: case 0x48: ins.operand_count = 2; break;
+        case 0x4C: case 0x4D: ins.operand_count = 3; break;
+        case 0x56: ins.operand_count = 4; break;
+        default: throw std::runtime_error(std::format("Unknown particle expression opcode {:02X} at {:X}", ins.opcode, ip));
+        }
+        if (ins.operand_count >= bytes.count - ip)
+            throw std::runtime_error(std::format("Truncated particle expression instruction at {:X}", ip));
+        for (size_t i = 0; i < ins.operand_count; ++i) ins.operands[i] = tag.u8_at(bytes.data + ip + i + 1);
+        out.instructions.push_back(ins);
+        ip += 1 + ins.operand_count;
+    }
+    return out;
+}
+
 std::vector<MapParticle> load_map_particles(PackageManager& pm, const MapLayout& map) {
     std::vector<MapParticle> out;
     std::set<std::pair<uint64_t, uint32_t>> emitted;

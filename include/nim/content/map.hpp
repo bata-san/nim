@@ -478,6 +478,18 @@ struct ParticleSystem {
     TagHash mesh;
 };
 ParticleSystem load_particle_system(PackageManager& pm, TagHash tag);
+struct ParticleExpressionInstruction {
+    size_t offset = 0;
+    uint8_t opcode = 0, operand_count = 0;
+    std::array<uint8_t, 4> operands{};
+};
+struct ParticleExpressionProgram {
+    std::vector<std::array<float, 4>> initial, constants;
+    std::vector<uint32_t> channels;
+    std::vector<ParticleExpressionInstruction> instructions;
+};
+ParticleExpressionProgram read_particle_expression_program(std::span<const uint8_t> definition);
+
 // The particle systems a map places: nodes -> entity (8080BAAD) -> components (8080BADB) that
 // name systems (the sequencer data 8080B66D of a pattern). One per (node, system), at the node's
 // transform. Needs the hash64 index (PackageManager::build_hash64_index).

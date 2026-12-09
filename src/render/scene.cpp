@@ -679,6 +679,8 @@ void StaticMeshScene::release(Gpu& gpu) {
     moving_casters_generation_ = UINT64_MAX;
     for (auto& bundle : draw_bundles_) bundle = {};
     instance_total_ = 0;
+    for (const auto& entry : authored_heap_views_) gpu.srv().free(entry.second, 1);
+    authored_heap_views_.clear();
     texture_cache_.clear();
     geometry_cache_.clear();
     constant_cache_.clear();
@@ -2627,10 +2629,32 @@ void StaticMeshScene::add_mesh_parts(Gpu& gpu, PreparedMesh&& mesh, const std::v
         item.ps_sources = std::move(g.ps_sources);
         upload_textures(g.textures, item.ps_sources, item.textures);
         upload_textures(g.vs_textures, item.vs_sources, item.vs_textures);
-        for (const auto& [index, texture] : g.vs_heap_textures)
-            item.vs_heap_textures[index] = upload_texture(item.vs_material.heap_resources.at(index), *texture);
-        for (const auto& [index, texture] : g.ps_heap_textures)
-            item.ps_heap_textures[index] = upload_texture(item.ps_material.heap_resources.at(index), *texture);
+        const auto bind_authored_views = [&](const TechniqueStage& stage, const auto& textures, auto& views) {
+            for (const auto& write : stage.heap_writes) {
+                if (write.external || write.kind == TfxHeapKind::Sampler) continue;
+                if (write.kind != TfxHeapKind::Texture)
+                    throw UnsupportedMeshPart("Authored material UAV has no writable producer");
+                const auto tag = stage.heap_resources.at(write.index);
+                const auto resource = upload_texture(tag, *textures.at(write.index));
+                const ExternStore::Tex view{resource.Get()};
+                const auto kind = game_heap_kind(view, write.view_type, false);
+                const auto key = std::pair{tag.value, kind};
+                auto cached = authored_heap_views_.find(key);
+                if (cached == authored_heap_views_.end()) {
+                    const uint32_t descriptor = gpu.srv().alloc(1);
+                    try {
+                        write_game_srv(dev, view, kind, gpu.srv().cpu(descriptor));
+                        cached = authored_heap_views_.emplace(key, descriptor).first;
+                    } catch (...) {
+                        gpu.srv().free(descriptor, 1);
+                        throw;
+                    }
+                }
+                views[write.reg] = cached->second;
+            }
+        };
+        bind_authored_views(item.vs_material, g.vs_heap_textures, item.vs_heap_views);
+        bind_authored_views(item.ps_material, g.ps_heap_textures, item.ps_heap_views);
         const auto vs_reflection = reflect(g.info.vs, g.vs);
         const auto ps_reflection = reflect(g.info.ps, g.ps);
         for (auto [reflection, registers] : {std::pair{vs_reflection.get(), &item.vs_cbvs}, std::pair{ps_reflection.get(), &item.ps_cbvs}}) {
@@ -2668,6 +2692,21 @@ void StaticMeshScene::add_mesh_parts(Gpu& gpu, PreparedMesh&& mesh, const std::v
             for (const auto& [reg, sampler] : g.vs_heap_samplers) item.vs_heap_samplers[reg] = game_sampler_index(gpu, sampler);
             for (const auto& [reg, sampler] : g.ps_heap_samplers) item.ps_heap_samplers[reg] = game_sampler_index(gpu, sampler);
         }
+        const auto freeze_authored_material = [&](TechniqueStage& stage, const auto& views, const auto& samplers,
+                                                  const std::vector<float4>& initial, GpuBuffer& buffer) {
+            if (stage.heap_writes.empty() || !stage.bytecode.empty() ||
+                std::ranges::any_of(stage.heap_writes, &TfxHeapWrite::external)) return;
+            auto constants = initial;
+            for (const auto& write : stage.heap_writes) {
+                const uint32_t descriptor = write.kind == TfxHeapKind::Sampler ? samplers.at(write.reg) : views.at(write.reg);
+                if (write.reg >= constants.size()) constants.resize(size_t(write.reg) + 1);
+                constants[write.reg][0] = std::bit_cast<float>(descriptor);
+            }
+            buffer = upload_constants(gpu, constants);
+            stage.heap_writes.clear();
+        };
+        freeze_authored_material(item.vs_material, item.vs_heap_views, item.vs_heap_samplers, g.vs_cb0, item.vs_cb0);
+        freeze_authored_material(item.ps_material, item.ps_heap_views, item.ps_heap_samplers, g.cb0, item.cb0);
         const auto& ps_kinds = ps_reflection->kinds;
         const auto& vs_kinds = vs_reflection->kinds;
         const auto grid_scope = item.ps_sources.cbuffer_scopes.find(3);
@@ -3203,6 +3242,7 @@ void StaticMeshScene::update_materials(Gpu& gpu, uint32_t w, uint32_t h, const V
                                        const ExternStore* frame_inputs, bool shadow) {
     srv_frame_ = frame_table_copy(gpu);
     if (!material_externs_) return;
+    if (shadow) resolve_pipelines();
     auto& ext = *material_externs_;
     if (assembled_) for (auto& set : sets_) {
         if (!set.equipment || !set.equipment->current) continue;
@@ -3439,10 +3479,9 @@ void StaticMeshScene::update_materials(Gpu& gpu, uint32_t w, uint32_t h, const V
         for (const auto& write : material.heap_writes) {
             uint32_t descriptor;
             if (write.kind == TfxHeapKind::Sampler) descriptor = (vs ? it.vs_heap_samplers : it.ps_heap_samplers).at(write.reg);
+            else if (!write.external) descriptor = (vs ? it.vs_heap_views : it.ps_heap_views).at(write.reg);
             else {
-                ExternStore::Tex view;
-                if (write.external) view = ext.texture(write.extern_id, uint32_t(write.offset) * 8);
-                else view.resource = (vs ? it.vs_heap_textures : it.ps_heap_textures).at(write.index).Get();
+                const auto view = ext.texture(write.extern_id, uint32_t(write.offset) * 8);
                 if (!view.resource && !ext.estimate_null_texture(write.extern_id, uint32_t(write.offset) * 8))
                     throw std::runtime_error(std::format("Missing direct material extern {} +{:X}", write.extern_id, write.offset * 8));
                 const bool uav = write.kind == TfxHeapKind::Uav;
@@ -3489,9 +3528,9 @@ void StaticMeshScene::update_materials(Gpu& gpu, uint32_t w, uint32_t h, const V
     };
     auto process = [&](size_t index, Chunk& chunk) {
         auto& it = items_[index];
+        if (shadow && (!it.shadow_pso || !shadow_selected(index))) return;
         if (it.light_grid) it.light_grid_ready = frame_inputs && frame_inputs->texture(ext::Transparent, 0x28).resource;
         if (!item_instances(it)) return;  // culled this frame: not drawn, nothing to evaluate
-        if (shadow && !shadow_selected(index)) return;  // another layer of the sun shadow
       try {
         const auto& set = sets_[it.buffers];
         if (it.decal_volume)

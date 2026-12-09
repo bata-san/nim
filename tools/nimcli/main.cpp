@@ -1375,6 +1375,21 @@ int cmd_map_entity_lights(PackageManager& pm, TagHash bubble, TagHash activity) 
     return 0;
 }
 
+int cmd_particle_program(PackageManager& pm, TagHash tag) {
+    const auto system = load_particle_system(pm, tag);
+    const auto program = read_particle_expression_program(pm.read(system.definition));
+    std::println("{} definition {}: init {}, update {}, expand {}, draw {}", tag.str(), system.definition.str(),
+                 system.init.str(), system.update.str(), system.instance.str(), system.draw.str());
+    std::println("{} initial vectors, {} constants, {} channels, {} instructions",
+                 program.initial.size(), program.constants.size(), program.channels.size(), program.instructions.size());
+    for (const auto& ins : program.instructions) {
+        std::print("{:04X}  {:02X}", ins.offset, ins.opcode);
+        for (size_t i = 0; i < ins.operand_count; ++i) std::print(" {:02X}", ins.operands[i]);
+        std::println("");
+    }
+    return 0;
+}
+
 int cmd_map_fx(PackageManager& pm, TagHash bubble, TagHash activity) {
     pm.build_hash64_index();
     MapLayout map;
@@ -4562,7 +4577,7 @@ int main(int argc, char** argv) {
         return 2;
     }
     if (args.empty()) {
-        std::println(stderr, "usage: nimcli [--install DIR] pkgs|ls PKGID|types|read TAG [OUT]|verify [PKGID]");
+        std::println(stderr, "usage: nimcli [--install DIR] pkgs|ls PKGID|types|read TAG [OUT]|verify [PKGID]|particle-program TAG");
         return 2;
     }
     try {
@@ -4713,6 +4728,7 @@ int main(int argc, char** argv) {
             return cmd_map_component_class(pm, TagHash(parse_hex(args[1])), TagHash(parse_hex(args[2])), parse_hex(args[3]));
         if (cmd == "map-entity-lights" && args.size() >= 3)
             return cmd_map_entity_lights(pm, TagHash(parse_hex(args[1])), TagHash(parse_hex(args[2])));
+        if (cmd == "particle-program" && args.size() >= 2) return cmd_particle_program(pm, TagHash(parse_hex(args[1])));
         if (cmd == "map-fx" && args.size() >= 2)
             return cmd_map_fx(pm, TagHash(parse_hex(args[1])), args.size() >= 3 ? TagHash(parse_hex(args[2])) : TagHash{});
         if (cmd == "class-refs" && args.size() >= 2) return cmd_class_refs(pm, parse_hex(args[1]));

@@ -518,7 +518,8 @@ private:
             bool operator==(const WrittenView&) const = default;
         };
         std::map<uint32_t, WrittenView> written;
-        std::map<uint32_t, ComPtr<ID3D12Resource>> textures, vs_textures, vs_heap_textures, ps_heap_textures;
+        std::map<uint32_t, ComPtr<ID3D12Resource>> textures, vs_textures;
+        std::map<uint32_t, uint32_t> vs_heap_views, ps_heap_views;
     };
     static constexpr uint32_t kPsSrvs = 32, kVsSrvs = 32, kItemSrvs = kPsSrvs + kVsSrvs;
     static constexpr uint32_t kSrvCopies = Gpu::kFramesInFlight + 1;
@@ -723,6 +724,7 @@ private:
     GpuBuffer white_color_, zero_color_;
     BufferArena arena_;  // geometry and fixed constants of this scene  // 1 x RGBA8 white: VS colour stream of meshes without one
     std::map<uint32_t, ComPtr<ID3D12Resource>> texture_cache_;
+    std::map<std::pair<uint32_t, BindingKind>, uint32_t> authored_heap_views_;
     std::unordered_map<uint32_t, GpuBuffer> geometry_cache_;
     // Read-only material constant buffers (cbuffer_init, 2 KB each) shared by identical content.
     std::unordered_map<uint64_t, std::vector<std::pair<std::vector<float4>, GpuBuffer>>> constant_cache_;
