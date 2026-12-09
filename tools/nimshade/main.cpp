@@ -17,6 +17,7 @@
 //            [--no-froxel-noise] (compare the original uniform-density atmosphere permutation)
 //            [--no-froxel-history] (compare per-frame density without reprojection)
 //            [--dump-lighting] (light/depth/sky/froxel buffers and camera metadata)
+#include "nim/content/asset_tags.hpp"
 #include "sampler.hpp"
 #include "map_export.hpp"
 #include "nim/content/animation.hpp"
@@ -907,13 +908,13 @@ int run(int argc, char** argv) {
                         const auto& q = ai_gameplay->squads[sq];
                         std::println("  squad {} ({}): {} here, {} members, {} positions, group {}, ship {}", sq, ai_gameplay->scripts[q.script].component.str(), n,
                                      q.members.size(), q.positions.size(), q.group ? ai_gameplay->scripts[*q.group].component.str() : "-",
-                                     std::ranges::any_of(q.positions, [](const auto& p) { return p.model.value == 0x80ACA5E7u; }));
+                                     std::ranges::any_of(q.positions, [](const auto& p) { return kUescDropshipModel.matches(p.model); }));
                     }
                 }
             }
             // The UESC dropship (3.71): the model of the dropship squads' spawner nodes.
             for (const auto& sq : ai_gameplay->squads)
-                if (const auto p = std::ranges::find(sq.positions, 0x80ACA5E7u, [](const MapGameplayPoint& q) { return q.model.value; });
+                if (const auto p = std::ranges::find_if(sq.positions, [](const MapGameplayPoint& q) { return kUescDropshipModel.matches(q.model); });
                     p != sq.positions.end()) {
                     auto ship = prepare_actor_dropship(pm, sources, p->model, dropship_entities(*ai_gameplay));
                     for (const auto& sp : ship.spawners)

@@ -1,3 +1,4 @@
+#include "nim/content/asset_tags.hpp"
 #include "nim/render/event_playback.hpp"
 
 #include <algorithm>
@@ -24,10 +25,9 @@ std::vector<PreparedEventTrack> prepare_event_tracks(PackageManager& pm, MapLayo
         for (auto placement : group.placements) {
             // Dropship spawners in other events (the convoy's five) are the AI's too: drawn as
             // tracks they stood still with no squad (3.133).
-            const uint32_t e = placement.entity.value;
-            if (e == 0x80ACA699 || e == 0x80ACA69F || e == 0x80ACA6A4) continue;
+            if (is_dropship_spawner(pm, placement.entity)) continue;
             const bool hidden = map.hidden_nodes.contains(placement.node);
-            const bool lockdown = placement.entity.value == 0x80B08991 || placement.entity.value == 0x80B0D412;
+            const bool lockdown = is_lockdown_ship(pm, placement.entity);
             if (placement.model.is_none()) {
                 if (!lockdown) continue;
                 const auto models = entity_dynamic_models(pm, placement.entity, sources);
@@ -35,7 +35,8 @@ std::vector<PreparedEventTrack> prepare_event_tracks(PackageManager& pm, MapLayo
                 placement.model = models.front();
             }
             const bool payload = !group.route.empty() &&
-                (placement.entity.value == 0x80AC9EEB || placement.entity.value == 0x80B0F90C);
+                (placement.entity == AssetTag{0x80AC9EEB, 0x80B3F91B}.in(pm) ||
+                 placement.entity == AssetTag{0x80B0F90C, 0x80B3F17F}.in(pm));
             const auto [it, fresh] = resources.try_emplace({placement.entity, placement.model});
             auto& r = it->second;
             if (fresh) {
@@ -174,7 +175,7 @@ void EventPlayback::step(StaticMeshScene& scene, float dt) {
             }
         }
         std::array<float, 3> position{rows[3], rows[7], rows[11]};
-        if (track.placement.model.value == 0x80B580E0 && !poses.empty() && poses.front().bones.size() > 1 &&
+        if (kFlyoverModel.matches(track.placement.model) && !poses.empty() && poses.front().bones.size() > 1 &&
             track.binding->skeleton.bind.size() > 1) {
             const auto point = (poses.front().bones[1] * track.binding->skeleton.bind[1]).translation;
             for (size_t axis = 0; axis < 3; ++axis)

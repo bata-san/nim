@@ -1,3 +1,4 @@
+#include "nim/content/asset_tags.hpp"
 #include "nim/content/animation.hpp"
 #include "nim/core/tag_reader.hpp"
 
@@ -311,7 +312,7 @@ AnimationRig load_animation_rig(PackageManager& pm, TagHash component) {
         // The Compiler's neck appendage has nonzero local rest rotations but zero
         // translations along its eight joints. The rotations bend its authored bind
         // chain. Treating them as full local transforms loses the downward orientation.
-        const bool compiler_appendage = component.value == 0x80B80983u && i >= 12 && i <= 19;
+        const bool compiler_appendage = kCompilerRig.matches(component) && i >= 12 && i <= 19;
         rig.bind_relative.push_back(space == 1 && (identity || compiler_appendage));
         rig.default_pose.push_back(rest);
         const size_t node = nodes.data + size_t(i) * 72;
@@ -838,8 +839,11 @@ void read_raw_tracks(const TagReader& r, size_t a, const BoneLists& bones, Anima
     auto ext = f32_vec(r, a + 0x28);
     auto mn = f32_vec(r, a + 0x38);
     const size_t comps = S + 4 * R + 3 * T;
-    if (v.size() != size_t(F) * comps || ext.size() != comps || mn.size() != comps || bones.s.size() != S ||
-        bones.r.size() != R || bones.t.size() != T)
+    const size_t linear_comps = S + 3 * T;
+    const bool packed_rotation = R && v.size() == size_t(F) * (S + 3 * R + 3 * T) &&
+                                 ext.size() == linear_comps && mn.size() == linear_comps;
+    if ((!packed_rotation && (v.size() != size_t(F) * comps || ext.size() != comps || mn.size() != comps)) ||
+        bones.s.size() != S || bones.r.size() != R || bones.t.size() != T)
         throw std::runtime_error("clip: raw track sizes do not match");
     auto val = [&](size_t i, size_t c) { return mn[c] + unorm16(v[i]) * ext[c]; };
     size_t o = 0;
@@ -851,14 +855,36 @@ void read_raw_tracks(const TagReader& r, size_t a, const BoneLists& bones, Anima
     for (uint32_t i = 0; i < R; ++i) {
         auto& tr = clip.rotations.emplace_back();
         tr.bone = bones.r[i];
-        const size_t c = S + 4 * i;
-        for (uint32_t f = 0; f < F; ++f, o += 4)
-            tr.frames.push_back(qnormalize({val(o, c), val(o + 1, c + 1), val(o + 2, c + 2), val(o + 3, c + 3)}));
+        if (packed_rotation) {
+            // The first two high bits select the omitted quaternion component,
+            // which is nonnegative. The remaining components stay in axis order.
+            constexpr float step = 0.70710678118f / 16384.0f;
+            for (uint32_t f = 0; f < F; ++f, o += 3) {
+                if (v[o + 2] & 0x8000)
+                    throw std::runtime_error("clip: unverified packed raw quaternion layout");
+                const size_t omitted = (v[o] >> 15) | ((v[o + 1] >> 15) << 1);
+                std::array<float, 4> rotation{};
+                size_t source = o;
+                float squared = 0;
+                for (size_t axis = 0; axis < rotation.size(); ++axis) {
+                    if (axis == omitted) continue;
+                    const float component = (int(v[source++] & 0x7FFF) - 0x4000) * step;
+                    rotation[axis] = component;
+                    squared += component * component;
+                }
+                rotation[omitted] = std::sqrt(std::max(0.0f, 1.0f - squared));
+                tr.frames.push_back(qnormalize(rotation));
+            }
+        } else {
+            const size_t c = S + 4 * i;
+            for (uint32_t f = 0; f < F; ++f, o += 4)
+                tr.frames.push_back(qnormalize({val(o, c), val(o + 1, c + 1), val(o + 2, c + 2), val(o + 3, c + 3)}));
+        }
     }
     for (uint32_t i = 0; i < T; ++i) {
         auto& tr = clip.translations.emplace_back();
         tr.bone = bones.t[i];
-        const size_t c = S + 4 * R + 3 * i;
+        const size_t c = S + (packed_rotation ? 0 : 4 * R) + 3 * i;
         for (uint32_t f = 0; f < F; ++f, o += 3) tr.frames.push_back({val(o, c), val(o + 1, c + 1), val(o + 2, c + 2)});
     }
 }
@@ -1463,8 +1489,8 @@ void pose_skeleton(const Skeleton& sk, const AnimationRig& rig, const AnimationC
         }
         if (all) break;
     }
-    if (rig.component.value == 0x80B80983u &&
-        (clip.tag.value == 0x80A9714Au || clip.tag.value == 0x80A97171u || clip.tag.value == 0x80A97148u) &&
+    if (kCompilerRig.matches(rig.component) &&
+        (clip.name_hash == 0x4E575ADC || clip.name_hash == 0x36FAB918 || kCompilerIdle.matches(clip.tag)) &&
         sk.size() == 107) {
         // With no cloth simulation, use the authored hanging shape of the four cape
         // chains at rest. They follow the posed pelvis, so the cape stays attached.

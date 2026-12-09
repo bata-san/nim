@@ -1,3 +1,4 @@
+#include "nim/content/asset_tags.hpp"
 #include "nim/render/scene.hpp"
 #include "nim/render/material_job_index.hpp"
 #include "nim/render/visibility_lod.hpp"
@@ -1124,23 +1125,33 @@ PreparedMesh prepare_dynamic_model(PackageManager& pm, TagHash tag, const Dynami
         out.permutation = perm;
         out.permutation_count = materials->permutation_count;
     }
-    if (tag.value == 0x80B0CD84) out.channel_defaults[0x3969B148] = {0, 0, 0, 0};
+    if (tag == AssetTag{0x80B0CD84, 0x80B3AAA1}.in(pm)) out.channel_defaults[0x3969B148] = {0, 0, 0, 0};
     std::optional<RegionPermutations> turret_mount;
-    if (tag.value == 0x80A4A511u && !regions && materials) {
+    if (tag == AssetTag{0x80A4A511, 0x80A621F2}.in(pm) && !regions && materials) {
         // The standard UESC turret's selector has separate mutually exclusive mounts.
         // The map node's mount state is unresolved, so preview its authored "default" row.
         constexpr std::pair<uint32_t, uint32_t> tags[]{{0x26170C92u, 0xD7635D2Au}, {0x2229FB38u, 0x2EA8FB98u}};
-        turret_mount = entity_region_permutations(pm, TagHash(0x80A4A6B2u), tags);
+        turret_mount = entity_region_permutations(pm, AssetTag{0x80A4A6B2, 0x80A62444}.in(pm), tags);
         if (turret_mount) regions = &*turret_mount;
     }
     DynamicModel model = load_dynamic_model(pm, tag);
     TagHash curtain;
-    switch (tag.value) {
-    case 0x80AC9159u: case 0x80ACBD3Du: curtain = TagHash(0x80AC940Bu); break;
-    case 0x80AC9043u: curtain = TagHash(0x80AC8677u); break;
-    case 0x80A44CE9u: case 0x80A440ADu: curtain = TagHash(0x80A45C99u); break;
-    case 0x80A453D5u: case 0x80ACBC5Fu: curtain = TagHash(0x80A451A9u); break;
-    case 0x80A453B4u: curtain = TagHash(0x80A45D75u); break;
+    if (uses_direct_tfx(pm)) {
+        switch (tag.value) {
+        case 0x80A5F8B2u: case 0x80BB48B1u: curtain = TagHash(0x80A5F8A8u); break;
+        case 0x80BB6055u: curtain = TagHash(0x80BB604Cu); break;
+        case 0x80A5EA85u: case 0x80BB27E0u: curtain = TagHash(0x80A5EA7Cu); break;
+        case 0x80A5EE14u: case 0x80BB48A4u: curtain = TagHash(0x80A5EE0Bu); break;
+        case 0x80A5EC69u: curtain = TagHash(0x80A5EC60u); break;
+        }
+    } else {
+        switch (tag.value) {
+        case 0x80AC9159u: case 0x80ACBD3Du: curtain = TagHash(0x80AC940Bu); break;
+        case 0x80AC9043u: curtain = TagHash(0x80AC8677u); break;
+        case 0x80A44CE9u: case 0x80A440ADu: curtain = TagHash(0x80A45C99u); break;
+        case 0x80A453D5u: case 0x80ACBC5Fu: curtain = TagHash(0x80A451A9u); break;
+        case 0x80A453B4u: curtain = TagHash(0x80A45D75u); break;
+        }
     }
     if (!curtain.is_none()) {
         auto skeleton = load_skeleton(pm, curtain);
@@ -2185,7 +2196,8 @@ void StaticMeshScene::add_mesh(Gpu& gpu, PreparedMesh&& mesh, const std::vector<
                                std::span<const std::array<float, 12>> placements, std::span<const float> sky_order) {
     // These authored models are hidden in the map by user request, including activity placements.
     // 80B06EA9 is the red striped 75 m field volume placed by entity 80B0C913 on Dire Marsh.
-    if (!dynamic_ && (mesh.tag.value == 0x80B07D64u || mesh.tag.value == 0x80B08CCCu || mesh.tag.value == 0x80B06EA9u)) return;
+    if (!dynamic_ && (mesh.tag.value == 0x80B07D64u || AssetTag{0x80B08CCC, 0x80B3DA72}.matches(mesh.tag) ||
+                     AssetTag{0x80B06EA9, 0x80B3941E}.matches(mesh.tag))) return;
     if (!sky_order.empty() && (!mesh.dynamic || sky_order.size() != placements.size()))
         throw std::invalid_argument("Sky order requires one key per dynamic placement");
     scopes_resolved_ = false;
@@ -2347,7 +2359,7 @@ void StaticMeshScene::add_mesh_parts(Gpu& gpu, PreparedMesh&& mesh, const std::v
     if (mesh.inferred_dynamic_lod)
         material_externs_->note_estimate("dynamic model alternates: only the lowest external identifier is drawn",
                                          "parts with the same material, bind-pose bounds and index count are one piece's variants");
-    if (mesh.tag.value == 0x80A4A511u && mesh.region_hidden_parts)
+    if (AssetTag{0x80A4A511, 0x80A621F2}.matches(mesh.tag) && mesh.region_hidden_parts)
         material_externs_->note_estimate("UESC turret mount: authored default permutation",
                                          "per-placement mount tags are unresolved");
     if (mesh.curtain_skeleton && !dynamic_)
@@ -2569,8 +2581,8 @@ void StaticMeshScene::add_mesh_parts(Gpu& gpu, PreparedMesh&& mesh, const std::v
     for (auto& g : mesh.groups) {
         // The Compiler aura terminal contains the aura as translucent mesh parts.
         // It has no active encounter in the map viewer; retain its body and indicators.
-        if (!dynamic_ && adding_actor_ < 0 && mesh.tag.value == 0x80B0EE09u &&
-            g.ps_material.shader.value == 0x80B0ED91u) continue;
+        if (!dynamic_ && adding_actor_ < 0 && AssetTag{0x80B0EE09, 0x80B3BFCC}.matches(mesh.tag) &&
+            AssetTag{0x80B0ED91, 0x80B3BF74}.matches(g.ps_material.shader)) continue;
       try {
         Item item;
         // Finish recorded copies before a failed strict validation destroys this item's assets.
@@ -4348,13 +4360,13 @@ uint32_t StaticMeshScene::add_actor(Gpu& gpu, const PreparedMesh& mesh, const st
     const std::array<float, 12> identity{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0};
     PreparedMesh root = mesh;
     bool calm_compiler_cape = false;
-    if (root.tag.value == 0x80A9707Eu) {
+    if (kCompilerModel.matches(root.tag)) {
         for (auto& group : root.groups) {
             auto& ps = group.ps_material;
             // Both passes threshold the cape hem against a mask. Their TFX expressions
             // multiply frac(frame time) by this constant to scroll the mask vertically.
-            const auto scroll = ps.shader.value == 0x80A96FC2u ? 0x28u
-                : ps.shader.value == 0x80A9704Eu ? 0x02u : UINT32_MAX;
+            const auto scroll = AssetTag{0x80A96FC2, 0x80A62827}.matches(ps.shader) ? 0x28u
+                : AssetTag{0x80A9704E, 0x80A628A2}.matches(ps.shader) ? 0x02u : UINT32_MAX;
             if (scroll < ps.constants.size()) {
                 ps.constants[scroll] = {};
                 calm_compiler_cape = true;
@@ -4372,7 +4384,7 @@ uint32_t StaticMeshScene::add_actor(Gpu& gpu, const PreparedMesh& mesh, const st
         if (calm_compiler_cape)
             material_externs_->note_estimate("Compiler at rest: hanging cape chains follow the pelvis",
                                              "the original bind shape supplies the lower cape while idle; cloth simulation is unresolved");
-        if (mesh.tag.value == 0x80A9707Eu)
+        if (kCompilerModel.matches(mesh.tag))
             material_externs_->note_estimate("Compiler at rest: silver armor and half-strength green core",
                                              "0x5B7CD2A2 = 0 and 0x6057A3B9 = 0.875 select the original material paths");
     } catch (...) {

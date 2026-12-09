@@ -4,6 +4,7 @@
 // big buttons, and browsers whose right-hand panel is a live 3D view. Meshes are drawn with the
 // game's own G-buffer shaders and, by default, shaded by the game's own deferred lighting pass;
 // the UI itself is set in the game's fonts, read from the user's install at startup.
+#include "nim/content/asset_tags.hpp"
 #include "media.hpp"
 #include "movie_export.hpp"
 #include "frame_generation.hpp"
@@ -2318,7 +2319,7 @@ public:
             // The UESC dropship (3.71): the model of the dropship squads' spawner nodes; its sounds
             // (3.90) from every such node's entity.
             if (const auto ships = dropship_entities(*out.gameplay); !ships.empty())
-                out.ship = prepare_actor_dropship(pm, sources, TagHash(0x80ACA5E7u), ships);
+                out.ship = prepare_actor_dropship(pm, sources, kUescDropshipModel.in(pm), ships);
             // Scan drones (3.94): each drone entity once.
             for (const auto e : drone_entities(*out.gameplay)) out.drones.push_back(prepare_actor_drone(pm, sources, e));
         } catch (const std::exception& ex) {

@@ -1,3 +1,4 @@
+#include "nim/content/asset_tags.hpp"
 #include "nim/content/map.hpp"
 #include "nim/content/object_channels.hpp"
 
@@ -1978,14 +1979,14 @@ size_t hide_scripted_nodes(PackageManager& pm, MapLayout& map, TagHash activity,
             if (!entity) continue;
             if (expedition)
                 available_placements.try_emplace(id, MapEventPlacement{id, *entity, {}, quat_rows(r, entry)});
-            const bool lockdown = entity->value == 0x80B08991 || entity->value == 0x80B0D412;
-            const bool dropship = entity->value == 0x80ACA699 || entity->value == 0x80ACA69F || entity->value == 0x80ACA6A4;
+            const bool lockdown = is_lockdown_ship(pm, *entity);
+            const bool dropship = is_dropship_spawner(pm, *entity);
             if (!lockdown && !(expedition && dropship)) continue;
             map.hidden_nodes.insert(id);
             if (expedition && event_ids.insert(id).second) {
                 map.event_previews.push_back({id, lockdown ? "lockdown ship" : "UESC dropship", position, 1});
                 MapEventGroup group{id, {id}, {}, {}, dropship};
-                if (auto p = placement_of(id, dropship ? TagHash(0x80ACA5E7) : TagHash())) group.placements.push_back(*p);
+                if (auto p = placement_of(id, dropship ? kUescDropshipModel.in(pm) : TagHash())) group.placements.push_back(*p);
                 map.event_groups.push_back(std::move(group));
             }
         }
@@ -2043,14 +2044,44 @@ size_t hide_scripted_nodes(PackageManager& pm, MapLayout& map, TagHash activity,
             std::map<uint64_t, TagHash> ship_props;  // the flyover's hidden ships and props
             if (flyover) {
                 // The flyover's directly linked native layouts carry its ship and set dressing.
-                // The two props share model 80B580E0. Keep the gate tied to the original node.
-                for (const auto& [off, source] : g.scripts[k].links)
+                // The revised resources can keep their node tables inside the child slot.
+                for (const auto& [off, source] : g.scripts[k].links) {
                     for (const auto& [field, p] : g.scripts[source].placements) {
                         if (!map_positions.contains(p.id)) continue;
-                        if (p.entity.value == 0x80B580F3 || p.entity.value == 0x80B580F9)
+                        if (is_flyover_ship(pm, p.entity))
                             map.hidden_nodes.insert(p.id);
                         if (map.hidden_nodes.contains(p.id)) ship_props.try_emplace(p.id, p.model);
                     }
+                    if (!uses_direct_tfx(pm) || g.scripts[source].native_class != 0x8080B198) continue;
+                    for (const auto& [field, child_index] : g.scripts[source].links) {
+                        const auto& child = g.scripts[child_index];
+                        if (child.native_class != 0x8080B1AA || !child.slot || available_placements.contains(child.slot)) continue;
+                        const auto bytes = pm.read(child.component);
+                        const TagReader child_record(bytes);
+                        for (size_t offset = 0; offset + 4 <= bytes.size(); offset += 4) {
+                            const auto table = child_record.tag_at(offset);
+                            const auto* entry = table.is_pkg_ref() ? pm.entry(table) : nullptr;
+                            if (!entry || entry->reference != kClassMapNodeTable) continue;
+                            const auto nodes_bytes = pm.read(table);
+                            const TagReader reader(nodes_bytes);
+                            const auto nodes = reader.typed_vec_at(0x08, 0x8080B3F5, 0x90);
+                            if (!nodes) continue;
+                            for (size_t i = 0; i < nodes->count; ++i) {
+                                const size_t n = nodes->data + i * 0x90;
+                                if (reader.u64_at(n + 0x70) != child.slot) continue;
+                                const auto ship = pm.resolve64(reader.u64_at(n + 0x30));
+                                if (!ship || !is_flyover_ship(pm, *ship)) continue;
+                                const auto model = kFlyoverModel.in(pm);
+                                const std::array position{reader.f32_at(n + 0x10), reader.f32_at(n + 0x14), reader.f32_at(n + 0x18)};
+                                available_placements.try_emplace(child.slot, MapEventPlacement{child.slot, *ship, model, quat_rows(reader, n)});
+                                map_positions.try_emplace(child.slot, position);
+                                map.hidden_nodes.insert(child.slot);
+                                ship_props.try_emplace(child.slot, model);
+                            }
+                        }
+                    }
+                }
+                for (const auto& [node, model] : ship_props) placements.insert(node);
             }
             walk_placements(k, [&](size_t x) {
                 for (const auto& [off, point] : g.scripts[x].placements) {
@@ -2068,22 +2099,26 @@ size_t hide_scripted_nodes(PackageManager& pm, MapLayout& map, TagHash activity,
                 map.event_previews.push_back({key, name, map_positions.at(anchor), placements.size()});
                 {
                     MapEventGroup group{key, {placements.begin(), placements.end()}, {}, {}, false};
-                    // Convoy route groups in source-to-destination order (see 3.131).
-                    const std::array<uint32_t, 5> route_tags =
-                        key == 0x80AFB4DE ? std::array{0x80AFCDA8u, 0x80AFCD92u, 0x80AFCD61u, 0x80AFCD3Eu, 0x80AFCD16u} :
-                        key == 0x80B5723C ? std::array{0x80B5749Cu, 0x80B5747Fu, 0x80B57466u, 0x80B5744Eu, 0x80B5743Fu} :
-                                            std::array<uint32_t, 5>{};
-                    if (route_tags.front()) {
-                        std::vector<std::array<float, 3>> route;
-                        for (const auto tag : route_tags) {
-                            const auto group = std::ranges::find_if(g.point_groups, [&](const MapPointGroup& pg) {
-                                return g.scripts[pg.script].component.value == tag;
-                            });
-                            if (group == g.point_groups.end() || group->spline.size() < 2) {
-                                route.clear();
-                                break;
+                    if (name == "pf_uesc_convoy.es" || name == "pf_night_uesc_convoy.es") {
+                        // The convoy links its payload, then the named source-to-destination spline list.
+                        constexpr std::array fields{"pg_source", "pg_checkpoint_a", "pg_checkpoint_b", "pg_checkpoint_c", "pg_destination"};
+                        std::vector<const MapPointGroup*> sections;
+                        walk_placements(k, [&](size_t x) {
+                            if (!sections.empty()) return;
+                            const auto& object = g.scripts[x];
+                            if (!std::ranges::equal(object.names, fields, {}, [](const auto& field) { return field.second; })) return;
+                            for (const auto& [offset, linked] : object.links) {
+                                const auto section = std::ranges::find_if(g.point_groups, [&](const MapPointGroup& pg) {
+                                    return pg.script == linked && pg.spline.size() >= 2;
+                                });
+                                if (section != g.point_groups.end() && std::ranges::find(sections, &*section) == sections.end())
+                                    sections.push_back(&*section);
                             }
-                            const auto& points = group->spline;
+                        });
+                        std::vector<std::array<float, 3>> route;
+                        if (sections.size() != fields.size()) sections.clear();
+                        for (const auto* section : sections) {
+                            const auto& points = section->spline;
                             size_t join = 0;
                             if (!route.empty()) {
                                 // Adjacent authored sections overlap. Join at their nearest pair.
@@ -2217,6 +2252,8 @@ ParticleExpressionProgram read_particle_expression_program(std::span<const uint8
 
 std::vector<MapParticle> load_map_particles(PackageManager& pm, const MapLayout& map) {
     std::vector<MapParticle> out;
+    const TagHash suppressed_haze = map.bubble == AssetTag{0x80B385FA, 0x80B2A809}.in(pm)
+        ? AssetTag{0x80AA4CE0, 0x80AAF8C3}.in(pm) : TagHash{};
     std::set<std::pair<uint64_t, uint32_t>> emitted;
     std::unordered_map<uint32_t, std::vector<std::pair<uint32_t, uint32_t>>> entity_systems;  // (system, gate)
     for (const auto table : map.node_tables) {
@@ -2239,7 +2276,7 @@ std::vector<MapParticle> load_map_particles(PackageManager& pm, const MapLayout&
             const uint64_t h64 = r.u64_at(e + 0x30);
             if (!h64 || h64 == ~0ull) continue;
             const auto ent = pm.resolve64(h64);
-            if (!ent) continue;
+            if (!ent || *ent == suppressed_haze) continue;
             auto it = entity_systems.find(ent->value);
             if (it == entity_systems.end()) {
                 std::vector<std::pair<uint32_t, uint32_t>> systems;
@@ -2287,8 +2324,6 @@ std::vector<MapParticle> load_map_particles(PackageManager& pm, const MapLayout&
             if (it->second.empty()) continue;
             const auto rows = quat_rows(r, e);
             for (const auto& [s, gate] : it->second) {
-                // Hide the Compiler room's dark/haze FX entity (80AA4CE0: 80AA4CA0/80AA4CBF/80AA4CDE).
-                if (map.bubble.value == 0x80B385FAu && ent->value == 0x80AA4CE0u) continue;
                 if (node && node != ~0ull && !emitted.emplace(node, s).second) continue;
                 out.push_back({TagHash(s), rows, gate, event});
             }

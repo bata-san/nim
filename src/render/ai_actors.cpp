@@ -1,3 +1,4 @@
+#include "nim/content/asset_tags.hpp"
 #include "nim/render/ai_actors.hpp"
 
 #include <limits>
@@ -148,7 +149,7 @@ ActorCharacter prepare_character_model(PackageManager& pm, const ActorSources& s
         // DE53CE63, EAA8E3CF, D4FB5E33, E729F6E8 (faction_relationship), D6FA8024, 5B7CD2A2.
         // Channels set to 1 at rest: C6BC8C0E (inverted: 1 gives calm cb0[32]=0.5, cb0[44]=0.4,
         // cb0[93]=0.15), 4D092067 (1 keeps cape smooth), C47DCC9F (is_spawning = 1 skips clip) (推定).
-        if (motion.entity.value == 0x80A97147) {
+        if (kCompilerEntity.matches(motion.entity)) {
             for (const uint32_t h : {0x0EDC1DFFu, 0x7C7E0071u, 0x5CCDE335u, 0x764F77BAu, 0xAFBDF744u,
                                      0x4F454736u, 0x8694B692u, 0x11928353u, 0xEE29282Eu, 0xC22D14F8u,
                                      0xCB091BBCu, 0xDE53CE63u, 0xEAA8E3CFu, 0xD4FB5E33u, 0xE729F6E8u,
@@ -333,7 +334,7 @@ std::vector<TagHash> dropship_entities(const MapGameplay& gameplay) {
     std::vector<TagHash> out;
     for (const auto& sq : gameplay.squads)
         for (const auto& p : sq.positions)
-            if (p.model.value == 0x80ACA5E7u && p.entity.value && std::ranges::find(out, p.entity) == out.end()) out.push_back(p.entity);
+            if (kUescDropshipModel.matches(p.model) && p.entity.value && std::ranges::find(out, p.entity) == out.end()) out.push_back(p.entity);
     return out;
 }
 
@@ -397,8 +398,15 @@ ActorDropship prepare_actor_dropship(PackageManager& pm, const ActorSources& sou
         if (!anim || anim->clips.empty()) throw std::runtime_error("no clips fit its rig");
         // The root track: the rig node carrying the flight (the first with translation keys away
         // from the origin in any clip).
+        std::string rejected_clip;
         for (const auto& info : anim->clips) {
-            AnimationClip clip = load_animation_clip(pm, info.tag);
+            AnimationClip clip;
+            try {
+                clip = load_animation_clip(pm, info.tag);
+            } catch (const std::exception& ex) {
+                if (rejected_clip.empty()) rejected_clip = std::format("; {}: {}", info.tag.str(), ex.what());
+                continue;
+            }
             // A clip of one moving part alone (the inner rear panel) is the ramp.
             if (clip.rotations.size() == 1 && clip.rotations.front().frames.size() > 1 && !d.ramp) {
                 d.ramp = std::move(clip);
@@ -421,7 +429,7 @@ ActorDropship prepare_actor_dropship(PackageManager& pm, const ActorSources& sou
             else if (first < 1 && last < 1 && clip.frame_count < 100 && !d.open) d.open = std::move(clip);
         }
         if (d.arrivals.empty() || d.departures.empty() || !d.open) throw std::runtime_error(std::format(
-            "clips: {} arrivals, {} departures, {} open poses", d.arrivals.size(), d.departures.size(), d.open ? 1 : 0));
+            "clips: {} arrivals, {} departures, {} open poses{}", d.arrivals.size(), d.departures.size(), d.open ? 1 : 0, rejected_clip));
         // Each spawner entity's sounds, and the clips whose events its table names.
         auto best = [](const std::vector<AnimationClip>& clips, const EntitySounds& sounds) {
             int pick = -1;
@@ -574,7 +582,7 @@ void AiActors::build(Gpu& gpu, StaticMeshScene& scene, const std::vector<std::ve
         uint32_t entity = 0;
         if (d.squad < gameplay.squads.size())
             for (const auto& p : gameplay.squads[d.squad].positions)
-                if (p.model.value == 0x80ACA5E7u && !entity) entity = p.entity.value;
+                if (kUescDropshipModel.matches(p.model) && !entity) entity = p.entity.value;
         dropship_entity_.push_back(entity);
     }
     // One drawable character per prepared mesh: characters sharing an entity and spawn tags (so

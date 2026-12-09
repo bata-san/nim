@@ -1,3 +1,4 @@
+#include "nim/content/asset_tags.hpp"
 #include "nim/sim/ai.hpp"
 
 #include "nim/content/animation.hpp"
@@ -16,7 +17,6 @@ namespace nim {
 namespace {
 
 constexpr float kPi = std::numbers::pi_v<float>;
-constexpr uint32_t kDropshipModel = 0x80ACA5E7;  // the UESC dropship (3.71)
 
 float wrap_angle(float a) {
     while (a > kPi) a -= 2 * kPi;
@@ -559,14 +559,14 @@ MotionSet build_motion_set(PackageManager& pm, TagHash entity, float fps) {
         // own_idle picked 80A97171 because it is longer, causing severe neck trembling and a
         // hit-flinch appearance. Use seq 1 (80A97148) for idle and calm hover so the neck stays
         // steady and the lower cape does not billow.
-        if (entity.value == 0x80A97147u) {
+        if (kCompilerEntity.matches(entity)) {
             set.locomotion.clear();
             set.turns.clear();
             try {
-                const AnimationClip idle = load_animation_clip(pm, TagHash(0x80A97148u));
+                const AnimationClip idle = load_animation_clip(pm, kCompilerIdle.in(pm));
                 if (idle.frame_count > 1) {
                     MotionClip m;
-                    m.clip = TagHash(0x80A97148u);
+                    m.clip = kCompilerIdle.in(pm);
                     m.seconds = float(idle.frame_count - 1) / fps;
                     m.cyclic = true;
                     m.authored = true;
@@ -753,7 +753,7 @@ AiSimulation::AiSimulation(const MapGameplay& g, AiParams params, uint64_t seed,
         for (size_t s = 0; s < g.squads.size(); ++s) {
             if (!chosen[s]) continue;
             for (const auto& p : g.squads[s].positions)
-                if (p.model.value == kDropshipModel) {
+                if (kUescDropshipModel.matches(p.model)) {
                     by_spawner[{std::llround(p.position[0] * 100), std::llround(p.position[1] * 100), std::llround(p.position[2] * 100)}].push_back(s);
                     break;
                 }
@@ -774,7 +774,7 @@ AiSimulation::AiSimulation(const MapGameplay& g, AiParams params, uint64_t seed,
         // dropship, 80ACA5E7; the spawners sit in the `dropships` containers) arrives by ship.
         std::optional<size_t> ship;
         for (const auto& p : sq.positions)
-            if (p.model.value == kDropshipModel) {
+            if (kUescDropshipModel.matches(p.model)) {
                 // Squads whose spawners sit at the same coordinates share one ship: their members
                 // leave it one after another (two ships in one place would overlap).
                 if (const auto same = std::ranges::find_if(dropships_, [&](const AiDropship& o) {
@@ -823,7 +823,7 @@ AiSimulation::AiSimulation(const MapGameplay& g, AiParams params, uint64_t seed,
                     : (tier != character.tags.end() ? tier->second == boss : name.find("boss") != std::string::npos) ? params_.sight_boss
                     : (tier != character.tags.end() ? tier->second == elite : name.find("elite") != std::string::npos) ? params_.sight_elite
                     : params_.sight_base;
-            a.is_compiler = character.entity.value == 0x80A97147u || name.find("compiler") != std::string::npos;
+            a.is_compiler = kCompilerEntity.matches(character.entity) || name.find("compiler") != std::string::npos;
             if (a.is_compiler) {
                 a.sight = 45.0f;
                 a.preferred_range = 9.0f;
