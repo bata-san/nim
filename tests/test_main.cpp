@@ -1,5 +1,6 @@
 // Unit tests that do not need a game install.
 #include "nim/content/animation.hpp"
+#include "nim/render/preview_regions.hpp"
 #include "nim/content/asset_tags.hpp"
 #include "nim/content/audio.hpp"
 #include "nim/content/map_audio.hpp"
@@ -1005,6 +1006,22 @@ int main() {
         constexpr uint32_t region = 0x51E7A18D, perm = 0x4C58EF8F, state = 0x5266EA90;
         constexpr uint32_t body = 0x6DFE676D, shield = 0xF039E932;
         constexpr uint32_t elite = 0x8972D719, miniboss = 0xBA4C51BA, boss = 0x57C84687;
+        DynamicModelMaterials labels;
+        labels.part_tags = {{}, {{region, body}, {perm, elite}}, {{region, body}, {perm, 0xB45BD4FA}},
+                            {{region, body}, {perm, boss}}, {{state, 0x2CA33BDB}}, {{state, 1}}};
+        DynamicModel model;
+        auto& mesh = model.meshes.emplace_back();
+        mesh.part_range.fill(6);
+        mesh.part_range[0] = 0;
+        for (uint16_t i = 0; i < 6; ++i) {
+            auto& p = mesh.parts.emplace_back();
+            p.external_identifier = i;
+            p.lod_category = 3;
+            p.index_count = 3;
+        }
+        auto selected = preview_regions(labels, model);
+        for (size_t i = 0; i < 6; ++i)
+            CHECK(part_group_visible(labels.part_tags[i], selected) == (i == 0 || i == 2 || i == 4));
         RegionPermutations elite_assault;
         elite_assault.region_permutation = {{body, elite}, {0x45E82E50, elite}, {0x9D4305AE, elite}, {shield, elite}, {0x78241582, 0x98322C53}};
         const std::vector<std::pair<uint32_t, uint32_t>> wide = {{state, 0xF85655BE}, {region, shield}, {perm, boss}};

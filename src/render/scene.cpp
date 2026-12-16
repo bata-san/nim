@@ -2,6 +2,7 @@
 #include "nim/render/scene.hpp"
 #include "nim/render/material_job_index.hpp"
 #include "nim/render/visibility_lod.hpp"
+#include "nim/render/preview_regions.hpp"
 #include "nim/core/profile.hpp"
 #include "nim/core/parallel.hpp"
 #include "nim/content/map.hpp"
@@ -1137,6 +1138,11 @@ PreparedMesh prepare_dynamic_model(PackageManager& pm, TagHash tag, const Dynami
         if (turret_mount) regions = &*turret_mount;
     }
     DynamicModel model = load_dynamic_model(pm, tag);
+    RegionPermutations preview;
+    if (!regions && materials && !materials->part_tags.empty() && (!cache || !cache->map_geometry)) {
+        preview = preview_regions(*materials, model);
+        regions = &preview;
+    }
     TagHash curtain;
     if (uses_direct_tfx(pm)) {
         switch (tag.value) {
@@ -1263,7 +1269,8 @@ PreparedMesh prepare_dynamic_model(PackageManager& pm, TagHash tag, const Dynami
         for (uint8_t stage : kDrawnStages) {
             const size_t first = mesh.part_range[stage], last = std::min<size_t>(mesh.part_range[stage + 1], mesh.parts.size());
             uint8_t available = 0;
-            for (size_t k = first; k < last; ++k) available |= mesh.parts[k].lod_category;
+            for (size_t k = first; k < last; ++k)
+                if (!hidden[k] && mesh.parts[k].index_count) available |= mesh.parts[k].lod_category;
             highest_lod[stage] = uint8_t(available & -int(available));
         }
         {
@@ -1274,9 +1281,28 @@ PreparedMesh prepare_dynamic_model(PackageManager& pm, TagHash tag, const Dynami
                 if (!a.index_count || a.primitive_type != b.primitive_type || a.flags != b.flags || a.index_count != b.index_count ||
                     size_t(a.index_start) + a.index_count > index_count ||
                     size_t(b.index_start) + b.index_count > index_count) return false;
-                return std::memcmp(bufs.ib.data.data() + size_t(a.index_start) * index_width,
-                                   bufs.ib.data.data() + size_t(b.index_start) * index_width,
-                                   size_t(a.index_count) * index_width) == 0;
+                const auto* x = bufs.ib.data.data() + size_t(a.index_start) * index_width;
+                const auto* y = bufs.ib.data.data() + size_t(b.index_start) * index_width;
+                if (!std::memcmp(x, y, size_t(a.index_count) * index_width)) return true;
+                // Variant meshes duplicate vertices for different UVs. Require the same winding,
+                // strip cuts and skin at every corner, not just similar bounding boxes.
+                if (a.external_identifier == b.external_identifier) return false;
+                const auto& vb = bufs.vb0;
+                const size_t bytes = bufs.float_positions ? 12 : 6;
+                if (vb.stride < bytes) return false;
+                for (size_t i = 0; i < a.index_count; ++i) {
+                    uint32_t u = 0, v = 0;
+                    std::memcpy(&u, x + i * index_width, index_width);
+                    std::memcpy(&v, y + i * index_width, index_width);
+                    if (u == v) continue;
+                    const auto last = std::max(u, v);
+                    if (last == (index_width == 2 ? 0xffffu : UINT32_MAX) || last >= vb.data.size() / vb.stride ||
+                        std::memcmp(vb.data.data() + size_t(u) * vb.stride, vb.data.data() + size_t(v) * vb.stride, bytes)) return false;
+                    const auto& skin = bufs.skin;
+                    if (!skin.bones.empty() && (last >= skin.bones.size() || last >= skin.weights.size() ||
+                        skin.bones[u] != skin.bones[v] || skin.weights[u] != skin.weights[v])) return false;
+                }
+                return true;
             };
             auto bounds = [&](const DynamicMeshPart& part) {
                 std::array<float, 6> bb{1e9f, 1e9f, 1e9f, -1e9f, -1e9f, -1e9f};
@@ -1336,7 +1362,7 @@ PreparedMesh prepare_dynamic_model(PackageManager& pm, TagHash tag, const Dynami
                         const bool part_first = std::pair(part.lod_role != 1, part.external_identifier) < std::pair(other.lod_role != 1, other.external_identifier);
                         hidden[part_first ? j : k] = 1;
                         if (part_first) j = k, other_bb = bb;
-                        out.inferred_dynamic_lod |= map_geometry;
+                        out.inferred_dynamic_lod = true;
                         break;
                     }
                     if (!hidden[k] && std::ranges::none_of(seen, [&](const auto& e) { return e.first == k; })) seen.push_back({k, bb});
@@ -1686,9 +1712,55 @@ std::optional<PreviewAnimation> prepare_preview_animation(PackageManager& pm, co
     std::optional<PreviewAnimation> result;
     for (const auto& part : parts) {
         if (!preferred.is_none() && part.mesh->tag != preferred) continue;
-        if (!valid_skin(part) || part.rig.is_none()) continue;
-        auto rig = load_animation_rig(pm, part.rig);
-        auto matches = compatible_animation_clips(pm, rigs, rig, clips);
+        if (!valid_skin(part)) continue;
+        AnimationRig rig;
+        std::vector<ClipInfo> matches;
+        bool inferred = part.inferred;
+        if (!part.rig.is_none()) {
+            try {
+                rig = load_animation_rig(pm, part.rig);
+                matches = compatible_animation_clips(pm, rigs, rig, clips);
+            } catch (const std::exception&) {
+                rig = {};
+            }
+        }
+        if (matches.empty() && !clips.empty()) {
+            if (!related.empty() && !rig.component.is_none() &&
+                !compatible_animation_clips(pm, rigs, rig, related).empty()) continue;
+            // Duplicated skeletons may be assigned different animation banks. Resolve only
+            // a unique playable layout on exactly the same named bind hierarchy.
+            std::set<std::pair<TagHash, TagHash>> tested;
+            std::optional<AnimationRig> alternative;
+            std::vector<ClipInfo> playable;
+            for (const auto& [id, candidate] : rigs) {
+                if (candidate.rig.is_none() || candidate.rig == part.rig ||
+                    !tested.emplace(candidate.skeleton, candidate.rig).second) continue;
+                try {
+                    const auto sk = load_skeleton(pm, candidate.skeleton);
+                    if (sk.hashes != part.skeleton->hashes || sk.parents != part.skeleton->parents ||
+                        sk.bind != part.skeleton->bind || sk.inverse_bind != part.skeleton->inverse_bind) continue;
+                    auto other = load_animation_rig(pm, candidate.rig);
+                    auto list = compatible_animation_clips(pm, rigs, other, clips);
+                    if (list.empty()) continue;
+                    if (alternative && (alternative->node_layout != other.node_layout ||
+                        alternative->skeleton_bone != other.skeleton_bone || alternative->default_pose != other.default_pose ||
+                        alternative->bone_groups != other.bone_groups)) {
+                        alternative.reset();
+                        break;
+                    }
+                    if (!alternative || candidate.rig < alternative->component) {
+                        alternative = std::move(other);
+                        playable = std::move(list);
+                    }
+                } catch (const std::exception&) {}
+            }
+            if (alternative) {
+                rig = std::move(*alternative);
+                matches = std::move(playable);
+                inferred = true;
+            }
+        }
+        if (!rig.size()) continue;
         bool authored_clips = false;
         if (motions) {
             const auto owned = motions->find(part.mesh->tag.value);
@@ -1715,7 +1787,7 @@ std::optional<PreviewAnimation> prepare_preview_animation(PackageManager& pm, co
         }
         if (!authored_clips && preferred.is_none()) add_shared_body_clips(pm, rigs, rig, clips, related, matches);
         if (result && matches.empty() && !authored_clips) continue;
-        result = PreviewAnimation{part.mesh->tag, *part.skeleton, std::move(rig), std::move(matches), {}, part.inferred, authored_clips};
+        result = PreviewAnimation{part.mesh->tag, *part.skeleton, std::move(rig), std::move(matches), {}, inferred, authored_clips};
         if (authored_clips || !result->clips.empty()) break;
     }
     if (result && preferred.is_none() && parts.size() > 1) {
@@ -1875,7 +1947,7 @@ PreparedMesh prepare_static_mesh(PackageManager& pm, TagHash tag, const ChannelV
     std::vector<Pending> pending;
     std::array<uint8_t, 5> stage_lods{};
     for (const auto& g : mesh.groups)
-        if (drawn(g.render_stage))
+        if (drawn(g.render_stage) && mesh.parts.at(g.part_index).index_count)
             stage_lods[stage_slot(g.render_stage)] |= std::max<uint8_t>(1, mesh.parts.at(g.part_index).lod_category);
     const bool all_lods = cache && cache->map_geometry;
     for (size_t g = 0; g < mesh.groups.size(); ++g) {
@@ -2380,9 +2452,12 @@ void StaticMeshScene::add_mesh_parts(Gpu& gpu, PreparedMesh&& mesh, const std::v
         for (auto& [h, u] : mesh.channels) channels_.emplace(h, u);
     }
 
+    if (!map_geometry_ && mesh.region_hidden_parts)
+        material_externs_->note_estimate("preview: one permutation per region, intact state",
+                                         "prefer standard/default, then the most widely shared authored option without spawn tags");
     if (mesh.inferred_dynamic_lod)
         material_externs_->note_estimate("dynamic model alternates: only the lowest external identifier is drawn",
-                                         "parts with the same material, bind-pose bounds and index count are one piece's variants");
+                                         "same material with matching geometry (preview) or approximate bounds and counts (map)");
     if (mesh.tag == AssetTag{0x80A4A511, 0x80A621F2}.in(mesh.direct_tfx) && mesh.region_hidden_parts)
         material_externs_->note_estimate("UESC turret mount: authored default permutation",
                                          "per-placement mount tags are unresolved");
@@ -2665,6 +2740,32 @@ void StaticMeshScene::add_mesh_parts(Gpu& gpu, PreparedMesh&& mesh, const std::v
         item.ps_sources = std::move(g.ps_sources);
         upload_textures(g.textures, item.ps_sources, item.textures);
         upload_textures(g.vs_textures, item.vs_sources, item.vs_textures);
+        const auto authored_view = [&](TagHash tag, const ExternStore::Tex& view, BindingKind kind) {
+            const auto key = std::pair{tag.value, kind};
+            auto cached = authored_heap_views_.find(key);
+            if (cached == authored_heap_views_.end()) {
+                const uint32_t descriptor = gpu.srv().alloc(1);
+                try {
+                    write_game_srv(dev, view, kind, gpu.srv().cpu(descriptor));
+                    cached = authored_heap_views_.emplace(key, descriptor).first;
+                } catch (...) {
+                    gpu.srv().free(descriptor, 1);
+                    throw;
+                }
+            }
+            return cached->second;
+        };
+        // Bindless terrain PS uses its own b11 (the VS has offset and UV at b11).
+        // Its second vector is the same per-group dye texture as legacy PS t14.
+        if (item.ps_material.direct && item.own_regs.contains({ShaderStage::Vertex, 11}) &&
+            item.textures.contains(14)) {
+            const auto tag = item.ps_sources.textures.at(14);
+            const ExternStore::Tex view{item.textures.at(14).Get()};
+            std::vector<float4> values(4);
+            values[1][0] = std::bit_cast<float>(authored_view(tag, view, BindingKind::Texture2D));
+            item.own_cbvs.emplace_back(scope_root_parameter(ShaderStage::Pixel, 11), upload_constants(gpu, values));
+            item.own_regs.insert({ShaderStage::Pixel, 11});
+        }
         const auto bind_authored_views = [&](const TechniqueStage& stage, const auto& textures, auto& views) {
             for (const auto& write : stage.heap_writes) {
                 if (write.external || write.kind == TfxHeapKind::Sampler) continue;
@@ -2674,19 +2775,7 @@ void StaticMeshScene::add_mesh_parts(Gpu& gpu, PreparedMesh&& mesh, const std::v
                 const auto resource = upload_texture(tag, *textures.at(write.index));
                 const ExternStore::Tex view{resource.Get()};
                 const auto kind = game_heap_kind(view, write.view_type, false);
-                const auto key = std::pair{tag.value, kind};
-                auto cached = authored_heap_views_.find(key);
-                if (cached == authored_heap_views_.end()) {
-                    const uint32_t descriptor = gpu.srv().alloc(1);
-                    try {
-                        write_game_srv(dev, view, kind, gpu.srv().cpu(descriptor));
-                        cached = authored_heap_views_.emplace(key, descriptor).first;
-                    } catch (...) {
-                        gpu.srv().free(descriptor, 1);
-                        throw;
-                    }
-                }
-                views[write.reg] = cached->second;
+                views[write.reg] = authored_view(tag, view, kind);
             }
         };
         bind_authored_views(item.vs_material, g.vs_heap_textures, item.vs_heap_views);
@@ -3051,6 +3140,14 @@ void StaticMeshScene::add_mesh_parts(Gpu& gpu, PreparedMesh&& mesh, const std::v
             pd.RasterizerState.DepthBias = -16;
             pd.RasterizerState.SlopeScaledDepthBias = -2;
             pd.RasterizerState.DepthBiasClamp = -0.01f;
+        } else if (decal && !projected && !standalone_decal_) {
+            // Authored mesh decals sit on quantized copies of the base surface.
+            // Reverse Z: pull only this read-only pass forward, never the base or volume decals.
+            pd.RasterizerState.DepthBias = 64;
+            pd.RasterizerState.SlopeScaledDepthBias = 1.0f;
+            pd.RasterizerState.DepthBiasClamp = 0.000005f;
+            material_externs_->note_estimate("mesh decal: positive reverse-Z depth bias",
+                                             "coincident opaque and decal triangles, original pass bias unknown");
         } else if (armour_marking) {
             // This cutout shader draws lettering on skinned armour in the opaque pass.
             // Let it win over the surface it sits on after the two meshes are skinned.

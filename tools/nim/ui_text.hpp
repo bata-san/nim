@@ -201,6 +201,7 @@ enum class Lang : uint8_t { Ja, En, Ko, Count };
     X(MapKindTip, "マップ = マップ単体 / モード = 遊ぶモードが使うマップ (モード固有の配置と状態を含む)", "map = the map alone / mode = the map as a game mode uses it (with the mode's own placements and state)", "맵 = 맵 단독 / 모드 = 게임 모드가 쓰는 맵 (모드 고유 배치와 상태 포함)") \
     X(MapFilterHint, "  マップ / タグ", "  Map / tag", "  맵 / 태그")                                                  \
     X(MapRowStats, "{}   {} メッシュ · {} 配置", "{}   {} meshes · {} placements", "{}   메시 {}개 · 배치 {}개")          \
+    X(MapAllAreas, "全区画 / {}", "All areas / {}", "전체 구역 / {}") \
     X(MapActivityRow, "モード {} / 区画 {} → {}", "mode {} / part {} → {}", "모드 {} / 구역 {} → {}") \
     X(EventPalette, "イベントパレット", "Event palette", "이벤트 팔레트") \
     X(EventFilter, "イベントを絞り込む", "Filter events", "이벤트 필터") \

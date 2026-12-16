@@ -125,7 +125,11 @@ Terrain load_terrain(PackageManager& pm, TagHash tag) {
         t.hi[size_t(a)] = r.f32_at(0x20 + size_t(a) * 4);
     }
     for (int a = 0; a < 4; ++a) t.offset[size_t(a)] = r.f32_at(0x30 + size_t(a) * 4);
-    const auto groups = r.vec_at(0x50);
+    // The updated terrain header shortened the region before the group vector by 8 bytes.
+    // Match its typed array header rather than guessing from the package name.
+    const auto compact = r.typed_vec_at(0x48, 0x8080856C, 0x60);
+    const size_t buffers = compact ? 0x58 : 0x60;
+    const auto groups = compact ? *compact : r.vec_at(0x50);
     for (uint64_t g = 0; g < groups.count; ++g) {
         const size_t e = groups.data + size_t(g) * 0x60;
         Terrain::Group group;
@@ -133,12 +137,12 @@ Terrain load_terrain(PackageManager& pm, TagHash tag) {
         group.dyemap = r.tag_at(e + 0x50);
         t.groups.push_back(group);
     }
-    t.vertex0 = r.tag_at(0x60);
-    t.vertex1 = r.tag_at(0x64);
-    t.index = r.tag_at(0x68);
-    t.technique_shadow = r.tag_at(0x6C);
-    t.technique_depth = r.tag_at(0x70);
-    const auto parts = r.vec_at(0x78);
+    t.vertex0 = r.tag_at(buffers);
+    t.vertex1 = r.tag_at(buffers + 4);
+    t.index = r.tag_at(buffers + 8);
+    t.technique_shadow = r.tag_at(buffers + 12);
+    t.technique_depth = r.tag_at(buffers + 16);
+    const auto parts = r.vec_at(buffers + 24);
     for (uint64_t i = 0; i < parts.count; ++i) {
         const size_t e = parts.data + size_t(i) * 12;
         Terrain::Part part;
@@ -1034,7 +1038,7 @@ ActivityMapLayout activity_map_layout(const TagReader& reader) {
 }
 } // namespace
 
-std::vector<MapEntry> list_activity_maps(PackageManager& pm) {
+std::vector<MapEntry> list_activity_maps(PackageManager& pm, bool include_combined) {
     pm.build_hash64_index();
     std::vector<MapEntry> out;
     std::map<TagHash, std::string> names;
@@ -1057,11 +1061,12 @@ std::vector<MapEntry> list_activity_maps(PackageManager& pm) {
         const auto data = pm.read(named.hash);
         TagReader r(data);
         const auto maps = activity_map_layout(r).maps;
+        const size_t first = out.size();
         for (uint64_t k = 0; k < maps.count; ++k) {
             const size_t row = maps.data + size_t(k) * 0x38;
             const auto refs = r.vec_at(row + 0x28);
             if (!refs.count) continue;
-            // ActivityTab uses map_references[0] (including its documented multi-map limitation).
+            // Preserve the original single-area choices alongside the full view.
             const auto bubble = resolve_wide_hash(pm, r.u32_at(refs.data), r.u64_at(refs.data + 8));
             if (!bubble) throw std::runtime_error("unresolved activity map reference");
             const auto* entry = pm.entry(*bubble);
@@ -1075,6 +1080,15 @@ std::vector<MapEntry> list_activity_maps(PackageManager& pm) {
             m.bubble_name = r.u32_at(row + 8);
             out.push_back(std::move(m));
         }
+        // Only combine known contiguous districts. Other activities (e.g. Orbit) may
+        // represent unrelated scenes in the same coordinate space.
+        if (include_combined && out.size() - first > 1 &&
+            (named.name == "exp_perimeter" || named.name == "perimeter.perimeter_ambient")) {
+            MapEntry combined = out[first];
+            combined.name = named.name;
+            combined.activity_map = kAllActivityMaps;
+            out.push_back(std::move(combined));
+        }
       } catch (const std::exception& ex) {
         throw std::runtime_error(std::format("activity {} ({}): {}", named.hash.str(), named.name, ex.what()));
       }
@@ -1085,6 +1099,9 @@ std::vector<MapEntry> list_activity_maps(PackageManager& pm) {
 
 std::vector<TagHash> load_activity_node_tables(PackageManager& pm, TagHash activity, uint32_t bubble_name, uint32_t map_index) {
     std::set<TagHash> tables, activities, components;
+    const bool combined = map_index == kAllActivityMaps;
+    std::set<uint32_t> districts;
+    TagHash primary;
     auto load = [&](auto&& self, TagHash tag) -> void {
         if (tag.is_none() || !activities.insert(tag).second) return;
         const auto data = pm.read(tag);
@@ -1092,8 +1109,22 @@ std::vector<TagHash> load_activity_node_tables(PackageManager& pm, TagHash activ
         const auto [maps, ambient_offset] = activity_map_layout(r);
         for (uint64_t k = 0; k < maps.count; ++k) {
             const size_t row = maps.data + size_t(k) * 0x38;
-            if (tag == activity && k != map_index) continue;
-            if (r.u32_at(row + 8) != bubble_name) continue;
+            const auto name = r.u32_at(row + 8);
+            if (combined) {
+                // The expedition and its ambient activity order their rows differently.
+                if (tag == activity) districts.insert(name);
+                else if (!districts.contains(name)) continue;
+                const auto roots = r.vec_at(row + 0x28);
+                for (uint64_t i = 0; i < roots.count; ++i) {
+                    const auto addr = roots.data + size_t(i) * 16;
+                    const auto root = resolve_wide_hash(pm, r.u32_at(addr), r.u64_at(addr + 8));
+                    const auto* entry = root ? pm.entry(*root) : nullptr;
+                    if (!entry || entry->reference != kClassBubbleParent)
+                        throw std::runtime_error("invalid combined activity map reference");
+                    if (tag == activity && k == 0 && i == 0) primary = *root;
+                    if (*root != primary) tables.insert(*root);
+                }
+            } else if ((tag == activity && k != map_index) || name != bubble_name) continue;
             const auto phases = r.vec_at(row + 0x18);
             if (phases.count && phases.element_class != 0x8080B463) throw std::runtime_error("unknown activity phase class");
             for (uint64_t p = 0; p < phases.count; ++p) {
@@ -1119,7 +1150,7 @@ std::vector<TagHash> load_activity_node_tables(PackageManager& pm, TagHash activ
                     }
                 }
             }
-            break;  // DEIMOS ambient lookup selects the first matching bubble_name
+            if (!combined) break;  // DEIMOS ambient lookup selects the first matching bubble_name
         }
         const auto ambient = resolve_wide_hash(pm, r.u32_at(ambient_offset), r.u64_at(ambient_offset + 8));
         const auto* ambient_entry = ambient ? pm.entry(*ambient) : nullptr;
@@ -2275,6 +2306,7 @@ ParticleExpressionProgram read_particle_expression_program(std::span<const uint8
 
 std::vector<MapParticle> load_map_particles(PackageManager& pm, const MapLayout& map) {
     std::vector<MapParticle> out;
+    const bool revised = uses_direct_tfx(pm);
     const TagHash suppressed_haze = map.bubble == AssetTag{0x80B385FA, 0x80B2A809}.in(pm)
         ? AssetTag{0x80AA4CE0, 0x80AAF8C3}.in(pm) : TagHash{};
     std::set<std::pair<uint64_t, uint32_t>> emitted;
@@ -2347,6 +2379,9 @@ std::vector<MapParticle> load_map_particles(PackageManager& pm, const MapLayout&
             if (it->second.empty()) continue;
             const auto rows = quat_rows(r, e);
             for (const auto& [s, gate] : it->second) {
+                // The three overlapping crown emitters render as opaque black masses.
+                // Suppress only their map placements, preserving trunks and other FX.
+                if (revised && (s == 0x80A5C7D3 || s == 0x80A5C7F0 || s == 0x80A5C808)) continue;
                 if (node && node != ~0ull && !emitted.emplace(node, s).second) continue;
                 out.push_back({TagHash(s), rows, gate, event});
             }

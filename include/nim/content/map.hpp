@@ -32,7 +32,7 @@ inline constexpr uint32_t kClassTerrain = 0x80808567;
 // transform (cb11[1]), +0x50 dyemap texture>, 0x60 vertex0 (int16x4 position), 0x64 vertex1
 // (snorm16x4 normal, half2 texcoord), 0x68 index buffer (strips), 0x6C shadow / 0x70 depth-only
 // techniques, 0x78 Vec<part, 12 bytes: technique, index start u32, count u16, group u8, detail
-// u8 (0 = high ... 3 = thumbnail)>.
+// u8 (0 = high ... 3 = thumbnail)>. In the compact layout fields from 0x50 move back 8 bytes.
 struct Terrain {
     TagHash tag;
     std::array<float, 3> lo{}, hi{};
@@ -63,7 +63,9 @@ struct MapEntry {
 };
 // Every bubble with static geometry, in package order. Walks each bubble's structure tags.
 std::vector<MapEntry> list_maps(PackageManager& pm);
-std::vector<MapEntry> list_activity_maps(PackageManager& pm);
+inline constexpr uint32_t kAllActivityMaps = UINT32_MAX;
+std::vector<MapEntry> list_activity_maps(PackageManager& pm, bool include_combined = false);
+// kAllActivityMaps also returns the shared bubble roots for load_map_layout.
 // DEIMOS ActivityTab: selected SActivity.unk50 row plus matching ambient activity row.
 std::vector<TagHash> load_activity_node_tables(PackageManager& pm, TagHash activity, uint32_t bubble_name, uint32_t map_index);
 

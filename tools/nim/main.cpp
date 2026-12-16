@@ -1146,7 +1146,7 @@ private:
                 std::string err;
                 try {
                     maps = list_maps(*pm);
-                    auto activities = list_activity_maps(*pm);
+                    auto activities = list_activity_maps(*pm, true);
                     maps.insert(maps.end(), std::make_move_iterator(activities.begin()), std::make_move_iterator(activities.end()));
                 } catch (const std::exception& ex) {
                     err = ex.what();
@@ -1188,7 +1188,7 @@ private:
                     if (names.empty() && req.activity.is_none()) {
                         // Borrow the labels from a mode on this bubble without loading its objects.
                         for (const auto& mode : maps_) {
-                            if (mode.activity.is_none() || mode.bubble != req.bubble) continue;
+                            if (mode.activity.is_none() || mode.activity_map == kAllActivityMaps || mode.bubble != req.bubble) continue;
                             try {
                                 const auto mode_tables = load_activity_node_tables(*pm, mode.activity, mode.bubble_name, mode.activity_map);
                                 names = load_map_landmarks(*pm, mode_tables);
@@ -2774,6 +2774,7 @@ public:
             text_fit(dl, {pos.x + pad, pos.y + 2 * sc}, theme::kText, (m.name.empty() ? m.package : m.name).c_str(), row_max);
             text_fit(dl, {pos.x + pad, pos.y + 2 * sc + lh}, grey,
                      (m.activity.is_none() ? ui::trf(ui::S::MapRowStats, m.bubble.str(), m.statics, m.instances) :
+                      m.activity_map == kAllActivityMaps ? ui::trf(ui::S::MapAllAreas, m.activity.str()) :
                       ui::trf(ui::S::MapActivityRow, m.activity.str(), m.activity_map, m.bubble.str())).c_str(), row_max);
             ImGui::PopID();
         }
@@ -2845,6 +2846,7 @@ public:
         ImGui::SameLine();
         if (ImGui::SmallButton(ui::tr(ui::S::Copy))) ImGui::SetClipboardText(map.bubble.str().c_str());
         if (map.activity.is_none()) ImGui::TextDisabled(ui::tr(ui::S::MapViewLine), map.bubble.str().c_str());
+        else if (map.activity_map == kAllActivityMaps) ImGui::TextDisabled("%s", ui::trf(ui::S::MapAllAreas, map.activity.str()).c_str());
         else ImGui::TextDisabled(ui::tr(ui::S::ActivityViewLine), map.activity.str().c_str(), map.activity_map, map.bubble.str().c_str());
         if (map.events && !map.events->empty()) {
             const auto events = map.events;
@@ -2973,6 +2975,7 @@ public:
     void select_clip(int i) {
         if (!anim || i < 0 || i >= int(anim->binding.clips.size())) return;
         anim->clip = i;
+        anim->playing = true;
         anim->equipment_model = {};
         anim->frame = 0;
         anim->error.clear();
@@ -3119,8 +3122,14 @@ public:
         if (ImGui::Button(">##next_clip", {em * 2.1f, 0})) select_clip((clip_index + 1) % int(clips.size()));
         ImGui::SetItemTooltip("%s", ui::tr(ui::S::NextClip));
         ImGui::SameLine();
+        if (ImGui::Button(selected && a.playing ? ui::tr(ui::S::Pause) : ui::tr(ui::S::Play), {em * 5, 0})) {
+            if (selected) a.playing = !a.playing;
+            else {
+                const auto moving = std::ranges::find_if(clips, [](const ClipInfo& c) { return c.frames > 1; });
+                select_clip(moving == clips.end() ? 0 : int(moving - clips.begin()));
+            }
+        }
         ImGui::BeginDisabled(!selected);
-        if (ImGui::Button(a.playing ? ui::tr(ui::S::Pause) : ui::tr(ui::S::Play), {em * 5, 0})) a.playing = !a.playing;
         ImGui::SameLine();
         if (ImGui::Button("|<##rewind", {em * 2.1f, 0})) seek(0);
         ImGui::SetItemTooltip("%s", ui::tr(ui::S::Rewind));

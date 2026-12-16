@@ -11,7 +11,7 @@
 //            [--clip CLIP_TAG [--frame F] [--equipment MODEL]]  (skinned dynamic models)
 //            [--probe-index N --dump-probe-mask] (original CSG/GPU membership verification)
 //            [--probe-distance-fade] (opt in to the unverified camera-distance fade)
-//            [--activity TAG --activity-map N] (DEIMOS ActivityTab selection)
+//            [--activity TAG --activity-map N|all] (DEIMOS ActivityTab selection)
 //            [--entity-range BEGIN:END] (diagnostic half-open indices in the region's model list)
 //            [--verify-static-motion] (16 frozen TAA frames must have < 0.1 px motion)
 //            [--no-froxel-noise] (compare the original uniform-density atmosphere permutation)
@@ -262,7 +262,10 @@ int run(int argc, char** argv) {
         else if (args[i] == "--list-events") list_events = true;
         else if (args[i] == "--event-preview" && i + 1 < args.size()) event_preview = std::stoull(args[++i], nullptr, 16);
         else if (args[i] == "--event-seconds" && i + 1 < args.size()) event_seconds = std::stof(args[++i]);
-        else if (args[i] == "--activity-map" && i + 1 < args.size()) selected_activity_map = uint32_t(std::stoul(args[++i]));
+        else if (args[i] == "--activity-map" && i + 1 < args.size()) {
+            const auto& value = args[++i];
+            selected_activity_map = value == "all" ? kAllActivityMaps : uint32_t(std::stoul(value));
+        }
         else if (args[i] == "--no-entities") no_entities = true;
         else if (args[i] == "--ai") ai = true;
         else if (args[i] == "--ai-visible") ai_visible = true;
@@ -448,13 +451,14 @@ int run(int argc, char** argv) {
         auto t0 = std::chrono::steady_clock::now();
         std::vector<TagHash> activity_tables;
         if (!selected_activity.is_none()) {
-            const auto entries = list_activity_maps(pm);
+            const auto entries = list_activity_maps(pm, true);
             const auto choice = std::find_if(entries.begin(), entries.end(), [&](const MapEntry& m) {
                 return m.activity == selected_activity && m.activity_map == selected_activity_map && m.bubble == mesh_tag;
             });
             if (choice == entries.end()) throw std::runtime_error("activity/map selection does not reference this bubble");
             activity_tables = load_activity_node_tables(pm, choice->activity, choice->bubble_name, choice->activity_map);
-            std::println("activity_view {} map[{}]: {} selected phase/ambient node tables", selected_activity.str(), selected_activity_map, activity_tables.size());
+            std::println("activity_view {} map[{}]: {} selected roots/tables", selected_activity.str(),
+                         selected_activity_map == kAllActivityMaps ? "all" : std::to_string(selected_activity_map), activity_tables.size());
         } else std::println("map_view: bubble node tables only");
         MapLayout map = load_map_layout(pm, mesh_tag, activity_tables);
         pm.build_hash64_index();

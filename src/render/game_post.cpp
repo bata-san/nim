@@ -493,7 +493,9 @@ void GameLighting::render_post(Gpu& gpu, ID3D12GraphicsCommandList* cl, GBuffer&
         e.set(pp, 0x60, size4(w_, h_));
         // HDR already includes Frame exposure. Weight its luminance once, including during
         // adaptation; applying exposure a second time to the highlight term washed out FX.
-        const float highlight = std::max(p.bloom_highlight, 0.0f);
+        // Studio previews have fixed exposure. The map curve otherwise compounds
+        // bright translucent surfaces before bloom is added after the SDR LUT.
+        const float highlight = std::max(p.bloom_highlight, 0.0f) * (p.entity_preview ? 0.1f : 1.f);
         e.set(pp, 0xC0, float4{0.0f, highlight, 1.0f, 0.0f});
         ext_.note_estimate(std::format("bloom: initial downsample curve (extern 38 +0xC0) = 1 + {:g} * exposed luminance", highlight),
                            "engine post setting (not in game data); weights highlights such as glowing FX above the dim surfaces (3.111)");
@@ -546,7 +548,7 @@ void GameLighting::render_post(Gpu& gpu, ID3D12GraphicsCommandList* cl, GBuffer&
     if (bloom) {
         // Up the pyramid: blur the smallest level, then at each finer level weighted_add the
         // blurred coarser result to it and blur again (gaussian_10 with the engine's cb11 kernel).
-        constexpr float strength = 0.10f;
+        const float strength = p.entity_preview ? 0.012f : 0.10f;
         auto filter = [&](GamePipeline& pipeline, ID3D12Resource* src, ID3D12Resource* dst, uint32_t slot,
                           std::array<float4, 16> cb) {
             // The updated gaussian and line PS read their input from postprocess cb11[12].x.
@@ -638,7 +640,7 @@ void GameLighting::render_post(Gpu& gpu, ID3D12GraphicsCommandList* cl, GBuffer&
             ext_.note_estimate("lens glare: coarsest blurred bloom level, quarter-resolution upsample, Frame +0x24 = 1",
                                "map-authored optics techniques and texture; original broad filter and brightness are unknown");
         }
-        ext_.note_estimate("bloom: 4 levels (1/3..1/24), gaussian sigma 2 texels, strength 0.10",
+        ext_.note_estimate(std::format("bloom: 4 levels (1/3..1/24), gaussian sigma 2 texels, strength {:g}", strength),
                            "third-resolution chain follows a same-engine reference; Marathon weights and strength are unknown");
     }
 
