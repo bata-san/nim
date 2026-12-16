@@ -3,6 +3,7 @@
 #include "nim/render/material_job_index.hpp"
 #include "nim/render/visibility_lod.hpp"
 #include "nim/render/preview_regions.hpp"
+#include "nim/render/skin_precision.hpp"
 #include "nim/core/profile.hpp"
 #include "nim/core/parallel.hpp"
 #include "nim/content/map.hpp"
@@ -1057,11 +1058,11 @@ void pack_skin_vertex(V3 p, V3 normal, V3 tangent, uint32_t* pos, uint32_t* nrm)
     nrm[1] = (uint32_t(quant_snorm(tv, 16)) << 16) | (uint32_t(quant_snorm(tu, 16)) & 0xFFFF);
 }
 
-// Packed positions of skinned meshes ((position - offset) / range, 21/21/22-bit snorm) are clamped to
-// [-1, 1]. A range tied to the bind-pose box squashed limbs and parts that a clip moves farther
-// than that. Reserve 2048 m around the model for clips that move far from the bind pose.
-constexpr float kSkinMinRange = 2048.0f;
-float skin_pack_range(float half_extent) { return std::max(half_extent * 2.0f, kSkinMinRange); }
+// Map actors share immutable placement records. Preview objects use a pose-specific range.
+float skin_pack_range(V3 scale, bool world) {
+    if (world) return std::max({2048.f, 2 * std::abs(scale.x), 2 * std::abs(scale.y), 2 * std::abs(scale.z)});
+    return preview_skin_range({}, {scale.x, scale.y, scale.z});
+}
 
 // The bind pose in the layout the game's compute skinning writes (24-byte layout-7 vertices).
 bool pack_skin_streams(const VertexBuffer& vb0, V3 scale, float range, std::vector<uint32_t>& pos,
@@ -1229,9 +1230,8 @@ PreparedMesh prepare_dynamic_model(PackageManager& pm, TagHash tag, const Dynami
                 }
             }
         }
-        const float s1 = std::max({std::fabs(scale.x), std::fabs(scale.y), std::fabs(scale.z)});
         const bool packed = !bufs.float_positions &&
-            !mesh.skinning.is_none() && pack_skin_streams(bufs.vb0, scale, skin_pack_range(s1), bufs.skin_pos, bufs.skin_normal);
+            !mesh.skinning.is_none() && pack_skin_streams(bufs.vb0, scale, skin_pack_range(scale, cache && cache->map_geometry), bufs.skin_pos, bufs.skin_normal);
         if (packed) {
             try {
                 bufs.skin = decode_skin_weights(bufs.vb0, load_vertex_buffer(pm, mesh.skinning));
@@ -1455,9 +1455,8 @@ PreparedMesh prepare_dynamic_model(PackageManager& pm, TagHash tag, const Dynami
     cb[6] = {model.texcoord_scale[0], model.texcoord_scale[1], model.texcoord_offset[0], model.texcoord_offset[1]};
     // Dynamic SH / AO must come from the real object lighting scope, never a guessed 0.8.
     // c8-c11 previous placement (identity before placement), c12/c13 packed-position offset + 1D scale, c15-c18 identity.
-    const float s1 = std::max({std::fabs(scale.x), std::fabs(scale.y), std::fabs(scale.z)});
     cb[8] = {1, 0, 0, 0}; cb[9] = {0, 1, 0, 0}; cb[10] = {0, 0, 1, 0}; cb[11] = {0, 0, 0, 1};
-    cb[12] = cb[13] = {offset.x, offset.y, offset.z, skin_pack_range(s1)};
+    cb[12] = cb[13] = {offset.x, offset.y, offset.z, skin_pack_range(scale, cache && cache->map_geometry)};
     cb[15] = {1, 0, 0, 0}; cb[16] = {0, 1, 0, 0}; cb[17] = {0, 0, 1, 0}; cb[18] = {0, 0, 0, 1};
     return out;
 }
@@ -1579,20 +1578,24 @@ bool paired_equipment_clip(const ClipInfo& source, const ClipInfo& candidate) {
            !candidate.bone_groups.empty();
 }
 
-void add_shared_body_clips(PackageManager& pm, const ModelRigIndex& rigs, const AnimationRig& target,
+void add_shared_body_clips(PackageManager& pm, const ModelRigIndex& rigs, const AnimationRig& target, const Skeleton& skeleton,
                            std::span<const ClipInfo> clips, std::span<const ClipInfo> related, std::vector<ClipInfo>& result,
                            bool authored_shell = false) {
     // The first humanoid group includes the upper body, weapon socket and fingers. Later groups
     // belong to the specific rig and must not be interpreted using the other skeleton's indices.
-    if (target.bone_groups.empty() || target.bone_groups.front().hash != 0xC2D413D4) return;
+    if (target.bone_groups.empty()) return;
     const auto group = target.bone_groups.front();
+    // The short 8-node variants share five object-space nodes with the longer
+    // family. Only the prefix is transferable. Their trailing tracks differ.
+    const bool short_rig = group == AnimationBoneGroup{0x2F2F4C3C, 5} && target.size() == 8;
+    if (short_rig ? (!result.empty() || authored_shell) : group.hash != 0xC2D413D4) return;
     if (!group.bones || group.bones > target.size()) return;
     if (related.empty()) related = clips;
     std::vector<ClipInfo> candidates;
     for (const auto& clip : clips) {
         if (clip.bone_groups.empty() || clip.bone_groups.front() != group || clip.bones < group.bones ||
             std::ranges::find(result, clip.tag, &ClipInfo::tag) != result.end()) continue;
-        if (authored_shell || std::ranges::any_of(related, [&](const ClipInfo& other) { return paired_equipment_clip(clip, other); }))
+        if (short_rig || authored_shell || std::ranges::any_of(related, [&](const ClipInfo& other) { return paired_equipment_clip(clip, other); }))
             candidates.push_back(clip);
     }
     if (candidates.empty()) return;
@@ -1611,6 +1614,24 @@ void add_shared_body_clips(PackageManager& pm, const ModelRigIndex& rigs, const 
         if (!same_nodes) continue;
         for (auto& candidate : candidates) {
             if (candidate.shared_bones || candidate.bones != source.size() || candidate.bone_groups != source.bone_groups) continue;
+            if (short_rig) {
+                // Most clips only animate nodes outside the common group.
+                if (candidate.frames < 2) continue;
+                try {
+                    auto clip = load_animation_clip(pm, candidate.tag);
+                    ClipInfo common = candidate;
+                    common.shared_bones = uint16_t(group.bones);
+                    restrict_preview_clip(clip, common);
+                    std::vector<BoneTransform> initial, pose;
+                    pose_skeleton(skeleton, target, clip, 0, initial);
+                    bool moving = false;
+                    for (uint32_t i = 1; i < clip.frame_count && !moving; ++i) {
+                        pose_skeleton(skeleton, target, clip, float(i), pose);
+                        moving = pose != initial;
+                    }
+                    if (!moving) continue;
+                } catch (const std::exception&) { continue; }
+            }
             candidate.shared_bones = uint16_t(group.bones);
             result.push_back(candidate);
         }
@@ -1644,6 +1665,7 @@ std::optional<PreviewAnimation> prepare_preview_animation(PackageManager& pm, co
             try {
                 part.skeleton = load_skeleton(pm, found->second.skeleton);
                 part.rig = found->second.rig;
+                part.inferred = found->second.preview_geometry_match;
             } catch (const std::exception&) {
             }
         }
@@ -1777,7 +1799,7 @@ std::optional<PreviewAnimation> prepare_preview_animation(PackageManager& pm, co
                     for (const auto& clip : clips)
                         if (std::ranges::binary_search(owned->second.shell_clips, clip.tag)) shell_clips.push_back(clip);
                     const auto before = matches.size();
-                    add_shared_body_clips(pm, rigs, rig, shell_clips, related, matches, true);
+                    add_shared_body_clips(pm, rigs, rig, *part.skeleton, shell_clips, related, matches, true);
                     authored_clips |= matches.size() != before;
                     for (auto& clip : matches)
                         clip.shell_specific = std::ranges::binary_search(owned->second.shell_clips, clip.tag);
@@ -1785,7 +1807,7 @@ std::optional<PreviewAnimation> prepare_preview_animation(PackageManager& pm, co
                 }
             }
         }
-        if (!authored_clips && preferred.is_none()) add_shared_body_clips(pm, rigs, rig, clips, related, matches);
+        if (!authored_clips && (preferred.is_none() || matches.empty())) add_shared_body_clips(pm, rigs, rig, *part.skeleton, clips, related, matches);
         if (result && matches.empty() && !authored_clips) continue;
         result = PreviewAnimation{part.mesh->tag, *part.skeleton, std::move(rig), std::move(matches), {}, inferred, authored_clips};
         if (authored_clips || !result->clips.empty()) break;
@@ -2628,6 +2650,13 @@ void StaticMeshScene::add_mesh_parts(Gpu& gpu, PreparedMesh&& mesh, const std::v
                 }
                 set.skin_pack_offset = {mesh.model_cb[13][0], mesh.model_cb[13][1], mesh.model_cb[13][2]};
                 set.skin_range = mesh.model_cb[13][3];
+                if (!map_geometry_ && n == 1 && !set.equipment) {
+                    set.preview_skin_cb = std::make_unique<PlacementConstants>();
+                    auto& cb = set.preview_skin_cb->values;
+                    std::ranges::copy(mesh.model_cb, cb.begin());
+                    for (size_t col = 0; col < 4; ++col)
+                        cb[col] = cb[8 + col] = {placements[0][col], placements[0][4+col], placements[0][8+col], col == 3 ? 1.f : 0.f};
+                }
                 set.skin_ranges = used_vertex_ranges(mesh, size_t(&b - mesh.buffers.data()), b.skin.bones.size());
                 skinned_ = skin_dirty_ = true;
             } else if (cpu_skin && b.float_positions && !b.skin.bones.empty() &&
@@ -3377,6 +3406,12 @@ void StaticMeshScene::update_materials(Gpu& gpu, uint32_t w, uint32_t h, const V
     if (!material_externs_) return;
     if (shadow) resolve_pipelines();
     auto& ext = *material_externs_;
+    if (!map_geometry_) for (auto& set : sets_) {
+        if (!set.preview_skin_cb) continue;
+        const auto upload = gpu.dynamic(sizeof(PlacementConstants));
+        std::memcpy(upload.cpu, set.preview_skin_cb.get(), sizeof(PlacementConstants));
+        set.object_cb.gpu = upload.gpu;
+    }
     if (assembled_) for (auto& set : sets_) {
         if (!set.equipment || !set.equipment->current) continue;
         if (ext.first_note(0x45515549504D454Eull))
@@ -3458,7 +3493,7 @@ void StaticMeshScene::update_materials(Gpu& gpu, uint32_t w, uint32_t h, const V
     // constants are produced at most once per frame.
     if (!scopes_resolved_) {
         scope_defs_.clear();
-        std::map<std::tuple<uint32_t, ShaderStage, uint32_t>, uint32_t> slots;
+        std::map<std::tuple<uint32_t, ShaderStage, uint32_t, bool>, uint32_t> slots;
         for (auto& it : items_) {
             it.scope_slots.clear();
             it.object_params.clear();
@@ -3476,11 +3511,15 @@ void StaticMeshScene::update_materials(Gpu& gpu, uint32_t w, uint32_t h, const V
                         it.object_params.push_back(scope_root_parameter(stage, reg));
                         continue;
                     }
-                    const auto key = std::tuple{source->second.value, stage, reg};
+                    // This hologram shader multiplies its light directly by Frame[1].x,
+                    // bypassing the normal emissive gain. Keep its frame separate from glass.
+                    const bool glow = !map_geometry_ && stage == ShaderStage::Pixel && scope->name == "frame" &&
+                        it.ps_material.direct && it.ps_material.shader.value == 0x80A6047B;
+                    const auto key = std::tuple{source->second.value, stage, reg, glow};
                     auto slot = slots.find(key);
                     if (slot == slots.end()) {
                         slot = slots.emplace(key, uint32_t(scope_defs_.size())).first;
-                        scope_defs_.push_back({&*scope, stage, reg});
+                        scope_defs_.push_back({&*scope, stage, reg, glow});
                     }
                     it.scope_slots.emplace_back(scope_root_parameter(stage, reg), slot->second);
                 }
@@ -3502,6 +3541,12 @@ void StaticMeshScene::update_materials(Gpu& gpu, uint32_t w, uint32_t h, const V
         else if (scope->name == "frame") {
             const auto& frame = frame_inputs ? frame_inputs->frame_constants() : ext.frame_constants();
             constants.assign(frame.begin(), frame.end());
+            if (def.preview_glow) {
+                constexpr float preview_grid_gain = 0.18f;
+                constants[1][0] *= preview_grid_gain * material_emissive_gain_;
+                ext.note_estimate("preview hologram: 0.18 x Frame exposure",
+                                  "studio exposure for the translucent grid, original scene adaptation unknown");
+            }
         } else {
             const auto& core = scope->stages[size_t(scope_stage(stage))];
             const auto disassembly = disassemble_tfx(core.bytecode);
@@ -4142,10 +4187,21 @@ void StaticMeshScene::load_animation_equipment(Gpu& gpu, const std::vector<std::
 
 void StaticMeshScene::set_skin_poses(std::vector<ModelSkinPose> poses) {
     for (auto& set : sets_) {
+        if (!set.equipment && !set.preview_skin_cb) continue;
+        const auto pose = std::ranges::find(poses, set.model, &ModelSkinPose::model);
+        if (set.skin_src || set.skin_upload[0]) {
+            const auto c = set.skin_pack_offset, s = set.skin_scale;
+            const auto bones = pose == poses.end() ? std::span<const BoneTransform>{} : std::span<const BoneTransform>(pose->bones);
+            set.skin_range = preview_skin_range({c.x,c.y,c.z}, {s.x,s.y,s.z}, bones);
+            // t2 and t4 both read this frame's packed positions.
+            for (size_t row : {12u, 13u}) {
+                if (set.preview_skin_cb) set.preview_skin_cb->values[row][3] = set.skin_range;
+                if (set.equipment) set.equipment->constants[row][3] = set.skin_range;
+            }
+        }
         if (!set.equipment) continue;
         auto& prop = *set.equipment;
         prop.previous = prop.current;
-        const auto pose = std::ranges::find(poses, set.model, &ModelSkinPose::model);
         prop.current = pose == poses.end() ? std::nullopt : pose->placement;
     }
     skin_poses_ = std::move(poses);

@@ -81,6 +81,7 @@ AnimationRig load_animation_rig(PackageManager& pm, TagHash component);
 // Model tag -> skeleton and rig components, from the model's entity or an unambiguous parent.
 struct ModelRig {
     TagHash skeleton, rig;
+    bool preview_geometry_match = false;
     bool operator==(const ModelRig&) const = default;
 };
 using ModelRigIndex = std::unordered_map<uint32_t, ModelRig>;
@@ -92,7 +93,8 @@ struct ModelMotionBank {
 };
 using ModelMotionIndex = std::unordered_map<uint32_t, ModelMotionBank>;
 ModelRigIndex index_model_skeletons(PackageManager& pm, const std::unordered_map<uint32_t, DynamicModelMaterials>& materials,
-                                   ModelAssemblyIndex* assemblies = nullptr, ModelMotionIndex* motions = nullptr);
+                                   ModelAssemblyIndex* assemblies = nullptr, ModelMotionIndex* motions = nullptr,
+                                   bool preview_geometry_matches = false);
 // For an assembled part missing a direct binding, require a unique skeleton and rig layout
 // of the declared size which shares several authored bind joints with another part.
 std::optional<ModelRig> find_assembly_rig(PackageManager& pm, const ModelRigIndex& models, uint32_t bones,

@@ -615,6 +615,7 @@ private:
         TagHash model;
         V3 skin_scale, skin_offset, skin_pack_offset;
         float skin_range = 1;
+        std::unique_ptr<PlacementConstants> preview_skin_cb;
         std::vector<std::pair<uint32_t, uint32_t>> skin_ranges;  // [first, end) vertices the drawn parts use
         std::array<float, 12> actor_previous_rows{};
         std::array<ComPtr<ID3D12Resource>, Gpu::kFramesInFlight> skin_upload;
@@ -722,7 +723,7 @@ private:
     bool bundles_allowed_ = true;
     void cull(Gpu& gpu, const ViewMatrices& vm, uint32_t height, bool shadow = false);
     uint32_t item_instances(const Item& it) const;  // this frame's, after cull()
-    struct ScopeDef { const Scope* scope; ShaderStage stage; uint32_t reg; };
+    struct ScopeDef { const Scope* scope; ShaderStage stage; uint32_t reg; bool preview_glow; };
     std::vector<ScopeDef> scope_defs_;
     std::vector<D3D12_GPU_VIRTUAL_ADDRESS> scope_frame_;
     bool scopes_resolved_ = false;

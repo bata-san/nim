@@ -925,7 +925,7 @@ private:
                 if (e && e->reference == kClassDynamicModel) {
                     // The entity components hold the materials; index them once.
                     if (!materials_) materials_ = index_dynamic_model_materials(*pm);
-                    if (!rigs_) rigs_ = index_model_skeletons(*pm, *materials_, &assemblies_, &motions_);
+                    if (!rigs_) rigs_ = index_model_skeletons(*pm, *materials_, &assemblies_, &motions_, true);
                     r.mesh = prepare_entity_preview(*pm, tag, *materials_, assemblies_, live.permutation,
                                                     channels.empty() ? nullptr : &channels, thumb ? &thumbnail_cache_ : nullptr);
                     const auto skinned = [](const PreparedMesh& m) {

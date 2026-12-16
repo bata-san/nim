@@ -1,6 +1,7 @@
 // Unit tests that do not need a game install.
 #include "nim/content/animation.hpp"
 #include "nim/render/preview_regions.hpp"
+#include "nim/render/skin_precision.hpp"
 #include "nim/content/asset_tags.hpp"
 #include "nim/content/audio.hpp"
 #include "nim/content/map_audio.hpp"
@@ -492,6 +493,25 @@ int main() {
         CHECK(!map_clip_groups(clip, rig));
     }
 
+    {
+        // A 15 cm prop must preserve engraved text. A moving bone can leave
+        // the original box by hundreds of metres without clamping its vertices.
+        const std::array<float, 3> center{1, 2, 3}, half{0.1f, 0.1f, 0.15f};
+        const float rest = preview_skin_range(center, half);
+        CHECK(rest / 1048576.f < 0.00001f);
+        BoneTransform moved;
+        moved.translation = {315, -8, 11};
+        moved.rotation = {0, 0, 1, 0};
+        moved.scale = 2;
+        const float range = preview_skin_range(center, half, std::span(&moved, 1));
+        for (unsigned mask = 0; mask < 8; ++mask) {
+            auto corner = center;
+            for (int k = 0; k < 3; ++k) corner[k] += (mask & (1u << k)) ? half[k] : -half[k];
+            auto p = transform_point(moved, corner);
+            for (int k = 0; k < 3; ++k) CHECK(std::abs(p[k] - center[k]) < range);
+        }
+        CHECK(preview_skin_range(center, half) == rest);
+    }
     {
         // A local mechanical joint slides and scales. Its child follows the resulting transform.
         Skeleton mechanism;

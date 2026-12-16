@@ -281,7 +281,7 @@ enum class Lang : uint8_t { Ja, En, Ko, Count };
     X(RigCompatibleClips, "リグで再生可能な候補（所属は未確認）", "Rig-compatible clips (ownership unverified)", "리그 호환 후보 (소속 미확인)") \
     X(ShellClipLabel, "[シェル専用]", "[Shell-specific]", "[셸 전용]") \
     X(SharedClipLabel, "[共通]", "[Shared]", "[공통]") \
-    X(SharedBodyClip, "共通の人体ボーンで再生（推定）", "Playing shared body bones (estimated)", "공통 신체 본 재생 (추정)") \
+    X(SharedBodyClip, "共通ボーンで再生（推定）", "Playing shared bones (estimated)", "공통 본 재생 (추정)") \
     X(SourcePart, "再生元パーツ %s", "Playing from part %s", "재생 원본 파츠 %s")                                         \
     X(NoClips, "対応するクリップが見つかりません", "No matching clips found", "맞는 클립을 찾지 못했습니다")                  \
     X(ClipsSameRig, "ボーン構成が同じリグのクリップを使用", "Using clips from a rig with the same bone layout",            \

@@ -1166,7 +1166,7 @@ int run(int argc, char** argv) {
         ModelAssemblyIndex assemblies;
         ModelMotionIndex motions;
         ModelRigIndex rigs;
-        if (!single_model || clip_tag || list_clips) rigs = index_model_skeletons(pm, mats, single_model ? nullptr : &assemblies, list_clips || clip_tag ? &motions : nullptr);
+        if (!single_model || clip_tag || list_clips) rigs = index_model_skeletons(pm, mats, single_model ? nullptr : &assemblies, list_clips || clip_tag ? &motions : nullptr, true);
         auto it = mats.find(mesh_tag.value);
         std::println("dynamic model: {} components indexed in {:.1f}s, materials {}", mats.size(),
                      std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(),

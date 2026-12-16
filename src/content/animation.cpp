@@ -354,7 +354,8 @@ AnimationRig load_animation_rig(PackageManager& pm, TagHash component) {
 }
 
 ModelRigIndex index_model_skeletons(
-    PackageManager& pm, const std::unordered_map<uint32_t, DynamicModelMaterials>& materials, ModelAssemblyIndex* assemblies, ModelMotionIndex* motions) {
+    PackageManager& pm, const std::unordered_map<uint32_t, DynamicModelMaterials>& materials, ModelAssemblyIndex* assemblies, ModelMotionIndex* motions,
+    bool preview_geometry_matches) {
     std::unordered_map<uint32_t, std::vector<uint32_t>> models_of;  // component -> models it places
     for (const auto& [model, m] : materials) models_of[m.component.value].push_back(model);
     std::unordered_set<uint32_t> skeletons, rigs;
@@ -367,7 +368,7 @@ ModelRigIndex index_model_skeletons(
     std::unordered_map<TagHash, std::vector<TagHash>> banks;
     std::unordered_map<TagHash, std::map<size_t, ShellMotionBranch>> shell_branches;
     if (motions) motions->clear();
-    std::vector<TagHash> entities;
+    std::vector<TagHash> entities, preview_models;
     for (const auto& info : pm.packages()) {
         Package& p = pm.open(info);
         for (uint32_t i = 0; i < p.entries().size(); ++i) {
@@ -375,6 +376,7 @@ ModelRigIndex index_model_skeletons(
             if (e.type != 8) continue;
             const TagHash tag = TagHash::make(info.pkg_id, uint16_t(i));
             if (e.reference == kClassEntity) entities.push_back(tag);
+            if (preview_geometry_matches && e.reference == kClassDynamicModel) preview_models.push_back(tag);
             if (e.reference != kClassComponent) continue;
             try {
                 auto bytes = pm.read(tag);
@@ -663,6 +665,43 @@ ModelRigIndex index_model_skeletons(
         for (auto& [model, parts] : by_member)
             if (!ambiguous_members.contains(model) && !ambiguous_roots.contains(model))
                 assemblies->try_emplace(model, std::move(parts));
+    }
+    if (preview_geometry_matches) {
+        // Reuse a binding only for identical skinned geometry and a unique
+        // authored skeleton/rig pair. Keep motion ownership separate.
+        using Streams = std::array<uint32_t, 4>;
+        using Key = std::tuple<uint32_t, std::array<float, 4>, std::array<float, 4>, std::vector<Streams>>;
+        struct Match { ModelRig binding; bool ambiguous = false; };
+        std::map<Key, Match> known;
+        std::vector<std::pair<TagHash, Key>> unbound;
+        for (auto tag : preview_models) try {
+            const auto model = load_dynamic_model(pm, tag);
+            std::vector<Streams> streams;
+            for (const auto& mesh : model.meshes) {
+                if (mesh.skinning.is_none() && mesh.weights.is_none()) continue;
+                streams.push_back({mesh.vertex0.value, mesh.index.value, mesh.skinning.value, mesh.weights.value});
+            }
+            if (streams.empty() || model.bone_count == 0 ||
+                !std::ranges::all_of(model.model_scale, [](float x) { return std::isfinite(x); }) ||
+                !std::ranges::all_of(model.model_offset, [](float x) { return std::isfinite(x); })) continue;
+            std::ranges::sort(streams);
+            Key key{model.bone_count, model.model_scale, model.model_offset, std::move(streams)};
+            const auto it = out.find(tag.value);
+            if (it == out.end()) unbound.emplace_back(tag, std::move(key));
+            else if (!it->second.skeleton.is_none()) {
+                const auto [entry, fresh] = known.try_emplace(std::move(key), Match{it->second});
+                if (!fresh && entry->second.binding != it->second) entry->second.ambiguous = true;
+            }
+        } catch (const std::exception&) {
+            // Unreadable models cannot establish equivalence.
+        }
+        for (const auto& [tag, key] : unbound) {
+            const auto it = known.find(key);
+            if (it == known.end() || it->second.ambiguous || it->second.binding.rig.is_none()) continue;
+            auto match = it->second.binding;
+            match.preview_geometry_match = true;
+            out.emplace(tag.value, match);
+        }
     }
     return out;
 }
