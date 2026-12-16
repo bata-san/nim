@@ -38,6 +38,8 @@ enum class Lang : uint8_t { Ja, En, Ko, Count };
     X(NavMaps, "マップ", "Maps", "맵") \
     X(NavText, "テキスト", "Text", "텍스트") \
     X(NavDialogue, "台詞", "Dialogue", "대사") \
+    X(NavTextures, "テクスチャ", "Textures", "텍스처") \
+    X(DescTextures, "全パッケージの画像を一覧表示", "Browse images from all packages", "모든 패키지의 이미지 보기") \
     X(NavMovies, "ムービー", "Movies", "영상") \
     X(NavCodex, "コデックス", "Codex", "코덱스") \
     X(NavPackages, "パッケージ", "Packages", "패키지") \

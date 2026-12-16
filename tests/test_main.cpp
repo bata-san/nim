@@ -36,6 +36,41 @@ static int g_failures = 0;
     } while (0)
 
 int main() {
+    {
+        // Package order: every face of mip 0, then every face of mip 1 in the resident entry.
+        Texture t;
+        t.dxgi_format = 95; // BC6H
+        t.width = t.height = 8;
+        t.array_size = 6;
+        t.mip_count = 2;
+        std::vector<uint8_t> tail;
+        for (uint8_t face = 0; face < 6; ++face) {
+            t.data.insert(t.data.end(), 64, face);
+            tail.insert(tail.end(), 16, uint8_t(10 + face));
+        }
+        unpack_texture_mips(t, tail);
+        CHECK(t.mip_count == 2 && t.data.size() == 480);
+        for (size_t i = 0; i < t.data.size(); ++i)
+            CHECK(t.data[i] == i / 80 + (i % 80 >= 64 ? 10 : 0));
+        CHECK(texture_slice(t, 4).data == std::vector<uint8_t>(64, 4));
+        CHECK(texture_slice(t, 2, 4).data == std::vector<uint8_t>(16, 12));
+        Texture flat;
+        flat.dxgi_format = 72;
+        flat.width = flat.height = 8;
+        flat.mip_count = 4;
+        flat.data.resize(32);
+        unpack_texture_mips(flat, std::vector<uint8_t>(24, 1));
+        CHECK(flat.mip_count == 4 && flat.data[31] == 0 && flat.data[55] == 1);
+        Texture volume;
+        volume.dxgi_format = 61;
+        volume.width = volume.height = volume.depth = 4;
+        volume.mip_count = 3;
+        volume.data.resize(64 + 8 + 1);
+        unpack_texture_mips(volume);
+        CHECK(volume.mip_count == 3);
+        volume.data[32] = 123;
+        CHECK(texture_slice(volume, 2, 2).data == std::vector<uint8_t>({123,0,0,0}));
+    }
     // Map exclusions select only tags belonging to the loaded package layout.
     CHECK(is_hidden_map_model(TagHash(0x80B07D64), false));
     CHECK(!is_hidden_map_model(TagHash(0x80B07D64), true));

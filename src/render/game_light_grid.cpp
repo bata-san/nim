@@ -229,6 +229,7 @@ void GameLighting::render_light_grid(Gpu& gpu, ID3D12GraphicsCommandList* cl, co
                 for (size_t c = 0; c < 4; ++c) std::copy_n(probe.local_to_world.begin() + c * 4, 4, local.c[c].begin());
                 const auto inverse_box = inverse_matrix(local);
                 for (size_t c = 0; c < 4; ++c) constants[24 + c] = inverse_box.c[c];
+                bind_probe_views(gpu, *cv, constants);
                 cb11 = upload(constants);
                 for (uint32_t off = 0xD0; off <= 0x160; off += 16) e.set(kSampling, off, float4{});
                 const std::pair<uint32_t, ID3D12Resource*> textures[] = {
@@ -321,14 +322,14 @@ void GameLighting::render_light_grid(Gpu& gpu, ID3D12GraphicsCommandList* cl, co
     if (sun_grid) {
         ext_.set_texture(ext::Transparent, 0x40, grid_sun_vis_[0].Get());
         ext_.note_estimate("transparent grid sun visibility: light_sample_points_shadow_compute on nim's sun shadow map, every cell replaced each frame, 1 outside the map",
-                           "extern 6 +0x30 compare slope = -map size (as the froxels); extern 0x43 +0x50 = (1, 0, 1, 1) with a constant in-range matrix at +0x60 (camera range test and temporal blend off)");
+                           "extern 6 +0x30 compare slope = -map size (as the froxels); grid shadow +0x50 = (1, 0, 1, 1) with a constant in-range matrix at +0x60 (camera range test and temporal blend off)");
     } else {
         ext_.estimate_texture(ext::Transparent, 0x40, no_atmosphere_.Get(), "sun visibility on transparent grid = 1");
     }
     ext_.set_scope_constants(ShaderStage::Pixel, 3, cb);
     ext_.set_scope_constants(ShaderStage::Vertex, 3, cb);
     if (preview) {
-        ext_.note_estimate("transparent preview: orbit_goliath_013b probe SH and reflection cube",
+        ext_.note_estimate("transparent preview: Studio Small 09 diffuse and reflection cube",
                            "the model viewer uses this room's probe for every placement");
     } else {
         ext_.note_estimate("transparent lighting: sky SH, then the map cubemap volumes within 64 m (largest first), on six 16x16x8 cascades, base cell 2 m",
@@ -407,14 +408,15 @@ void GameLighting::prepare_transparent_reflection(const ViewMatrices& vm, const 
                        "probe selection and outer 20% fade are viewer estimates; original shader blends the two samples");
     ext_.set_scope_constants(ShaderStage::Pixel, 8, reflection.constants);
     if (preview)
-        ext_.note_estimate("transparent reflection: fixed orbit_goliath_013b preview probe", "viewer preview environment");
+        ext_.note_estimate("transparent reflection: Studio Small 09 HDR probe", "viewer preview environment");
     else
         ext_.note_estimate("transparent reflection: smallest probe box holding each rendered mesh centre, sky outside",
                            "box membership and object centre are estimated; other stages retain a view-wide input");
 }
 
 void GameLighting::render_grid_sun(Gpu& gpu, ID3D12GraphicsCommandList* cl, const ScopeBufferFn& grid_scopes, const SunShadow& shadow) {
-    constexpr uint8_t kSun = 6, kMask = 0x43;  // extern 0x43 (67): the grid sample shadow block
+    constexpr uint8_t kSun = 6;
+    const uint8_t kMask = ext::grid_shadow(direct_resources_);
     auto* out = grid_sun_vis_[0].Get();
     auto* one = grid_sun_vis_[1].Get();
     if (!grid_sun_cleared_) {  // the "previous" input stays 1: cells outside the shadow map are lit

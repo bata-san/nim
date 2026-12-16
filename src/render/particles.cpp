@@ -391,7 +391,12 @@ void ParticleScene::render(Gpu& gpu, ID3D12GraphicsCommandList* cl, GBuffer& gb,
     // Copy only the blocks particle shaders read (10 KB vs copying the full 1 MB ExternStore).
     for (uint8_t block : {ext::Frame, ext::View, ext::Deferred, ext::Atmosphere, ext::Transparent, ext::GlobalLighting,
                           ext::ShadowMask, uint8_t(particle_compute_extern_ - 3), uint8_t(particle_compute_extern_ - 2), uint8_t(particle_compute_extern_ - 1)})
-        ext.copy_block_from(block, inputs);
+        // The grid, backdrop and reflection views are produced later. Previous-frame
+        // pointers may already have been released by a resize or a scene change.
+        if (opaque_pass && block == ext::Transparent) {
+            static const ExternStore empty;
+            ext.copy_block_from(block, empty);
+        } else ext.copy_block_from(block, inputs);
     ext.channels = inputs.channels;
     ext.channel_ids = inputs.channel_ids;
     ext.world_channels = inputs.world_channels;
@@ -448,7 +453,7 @@ void ParticleScene::render(Gpu& gpu, ID3D12GraphicsCommandList* cl, GBuffer& gb,
     const auto transforms_cb = upload(transforms);
     const std::array<float4, 32> location{};
     const auto location_cb = upload(location);
-    std::array<float4, 37> advanced{};
+    std::array<float4, 39> advanced{};
     advanced[7][3] = 1;
     std::map<std::pair<ShaderStage, uint32_t>, D3D12_GPU_VIRTUAL_ADDRESS> cache;
     D3D12_GPU_VIRTUAL_ADDRESS object_cb = 0;

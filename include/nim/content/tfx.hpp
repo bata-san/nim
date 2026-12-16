@@ -226,6 +226,10 @@ struct Texture {
     float4 tile_uv{};  // atlas local UV scale (xy) and per-frame UV step (zw)
     std::vector<uint8_t> data;  // full mip chain, D3D subresource order
 };
+// Convert the package's mip-major stream to D3D subresource order, including a split tail.
+void unpack_texture_mips(Texture& texture, std::span<const uint8_t> tail = {});
+// Isolate a 2D face or volume slice for direct image display.
+Texture texture_slice(const Texture& src, unsigned layer, unsigned max_dim = 0);
 Texture load_texture(PackageManager& pm, TagHash header);
 // Same, without the mips larger than max_dim (2D textures; others load in full). Reads only the
 // small data entry when its tail mips already cover the request.

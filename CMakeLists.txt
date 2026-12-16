@@ -100,6 +100,11 @@ add_executable(nim WIN32 tools/nim/main.cpp tools/nim/media.cpp tools/nim/movie_
     ${IMGUI_DIR}/imgui.cpp ${IMGUI_DIR}/imgui_draw.cpp ${IMGUI_DIR}/imgui_tables.cpp
     ${IMGUI_DIR}/imgui_widgets.cpp ${IMGUI_DIR}/imgui_demo.cpp
     ${IMGUI_DIR}/backends/imgui_impl_win32.cpp ${IMGUI_DIR}/backends/imgui_impl_dx12.cpp)
+enable_language(RC)
+foreach(viewer IN ITEMS nim nimshade)
+  target_sources(${viewer} PRIVATE assets/studio.rc)
+  target_include_directories(${viewer} PRIVATE assets)
+endforeach()
 target_include_directories(nim PRIVATE ${IMGUI_DIR})
 file(GLOB IMGUI_SOURCES ${IMGUI_DIR}/*.cpp ${IMGUI_DIR}/backends/*.cpp)
 set_source_files_properties(${IMGUI_SOURCES} PROPERTIES COMPILE_OPTIONS "/w")

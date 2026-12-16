@@ -5,6 +5,7 @@
 #include "nim/render/game_lighting.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstring>
 #include <format>
@@ -41,14 +42,14 @@ float4 size4(uint32_t w, uint32_t h) { return {float(w), float(h), 1.0f / float(
 // The engine fills the postprocess scope (cb11) of the separable blurs: [0] target size, [3] the
 // weights of five bilinear taps (outer, inner, centre), [4] / [5] their offsets along the axis and
 // the fixed offset across it, [6] scale, [7] bias. A 9-texel gaussian folded into the five taps.
-std::array<float4, 12> blur_scope(uint32_t w, uint32_t h, bool vertical, float sigma) {
+std::array<float4, 16> blur_scope(uint32_t w, uint32_t h, bool vertical, float sigma) {
     float g[5];
     for (int k = 0; k < 5; ++k) g[k] = std::exp(-float(k * k) / (2 * sigma * sigma));
     const float w1 = g[1] + g[2], w2 = g[3] + g[4];
     const float total = g[0] + 2 * (w1 + w2);
     const float o1 = (g[1] + 2 * g[2]) / w1, o2 = (3 * g[3] + 4 * g[4]) / w2;
     const float texel = vertical ? 1.0f / float(h) : 1.0f / float(w);
-    std::array<float4, 12> cb{};
+    std::array<float4, 16> cb{};
     cb[0] = size4(w, h);
     cb[3] = {w2 / total, w1 / total, g[0] / total, 0};
     cb[4] = {-o2 * texel, -o1 * texel, 0, 0};
@@ -360,7 +361,7 @@ void GameLighting::render_distortions(Gpu& gpu, ID3D12GraphicsCommandList* cl, c
         ext_.set(ext::Deferred, 0x00, float4{0, 1, 0, 0});
         ext_.set_texture(ext::Deferred, 0x98, distortion_view_depth_.Get());
         ext_.set_texture(ext::Deferred, 0xD8, gb.depth.Get(), DXGI_FORMAT_X32_TYPELESS_G8X24_UINT);
-        ext_.set(0x4C, 0x20, offset);
+        ext_.set(ext::distortion(direct_resources_), 0x20, offset);
         ext_.note_estimate("distortion: sky depth capped at 65504 m; UV amplitude 255 / framebuffer size",
                            "finite RG16F endpoint for the viewer's infinite projection; amplitude inferred from a same-engine reference");
         draw(cl, w, h);
@@ -547,7 +548,11 @@ void GameLighting::render_post(Gpu& gpu, ID3D12GraphicsCommandList* cl, GBuffer&
         // blurred coarser result to it and blur again (gaussian_10 with the engine's cb11 kernel).
         constexpr float strength = 0.10f;
         auto filter = [&](GamePipeline& pipeline, ID3D12Resource* src, ID3D12Resource* dst, uint32_t slot,
-                          const std::array<float4, 12>& cb) {
+                          std::array<float4, 16> cb) {
+            // The updated gaussian and line PS read their input from postprocess cb11[12].x.
+            // The legacy t0 binding alone leaves that heap index outside the old 12-vector block.
+            if (direct_resources_)
+                cb[12][0] = std::bit_cast<float>(game_resource_index(gpu, ExternStore::Tex{src}, BindingKind::Texture2D));
             const auto a = gpu.dynamic(cb.size() * sizeof(float4));
             std::memcpy(a.cpu, cb.data(), cb.size() * sizeof(float4));
             const ScopeBufferFn filter_scopes = [&, va = a.gpu](ShaderStage stage, uint32_t reg) -> D3D12_GPU_VIRTUAL_ADDRESS {
@@ -570,7 +575,7 @@ void GameLighting::render_post(Gpu& gpu, ID3D12GraphicsCommandList* cl, GBuffer&
             auto line = [&](GamePipeline& pipeline, ID3D12Resource* src, uint32_t dst, float4 weights, float4 offsets) {
                 const auto desc = bloom_line_[dst]->GetDesc();
                 const float texel = 1.0f / float(src->GetDesc().Width);
-                std::array<float4, 12> cb{};
+                std::array<float4, 16> cb{};
                 cb[0] = size4(uint32_t(desc.Width), desc.Height);
                 cb[3] = weights;
                 cb[4] = {offsets[0] * texel, offsets[1] * texel, 0, 0};

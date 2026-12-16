@@ -1346,6 +1346,7 @@ int run(int argc, char** argv) {
         game = true;
     }
     GameLighting gl;
+    const bool direct_layout = uses_direct_tfx(pm);
     ParticleScene particles;
     if (fx_radius >= 0) particles.radius = fx_radius;
     float fx_delta = 1.0f / 60;
@@ -1360,7 +1361,7 @@ int run(int argc, char** argv) {
     }
     auto prepare_game_frame = [&]() {
         gl.prepare_frame(gpu, gb, lp);
-        scene.set_exposure(gl.exposure());
+        scene.set_exposure(gl.exposure(), lp.emissive_gain);
         scene.set_global_channel_values(gl.externs().channels);
         scene.set_global_channels(gl.world_channels());
         scene.set_material_time_of_day(gl.time_of_day(lp));
@@ -1762,7 +1763,7 @@ int run(int argc, char** argv) {
         save("lighting-diffuse.bin", gpu.read_texture(gl.light_buffer(0), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, 8));
         save("lighting-specular.bin", gpu.read_texture(gl.light_buffer(1), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, 8));
         save("lighting-ibl.bin", gpu.read_texture(gl.specular_ibl(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, 8));
-        if (gl.externs().texture(0x5D, 0x00).resource == gl.material_occlusion())
+        if (gl.externs().texture(direct_layout ? 0x5C : 0x5D, 0x00).resource == gl.material_occlusion())
             save("lighting-material-ao.bin", gpu.read_texture(gl.material_occlusion(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, 1));
         if (gl.ssr_drawn()) {
             save("lighting-ssr-radiance.bin", gpu.read_texture(gl.ssr_radiance(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, 8));
@@ -1771,7 +1772,7 @@ int run(int argc, char** argv) {
         for (int k = 0; k < 2 && gl.volumetric_layer(k); ++k)
             save(k ? "lighting-shafts-near.bin" : "lighting-shafts-far.bin", gpu.read_texture(gl.volumetric_layer(k), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, 8));
         for (uint32_t bank = 0; bank < 2; ++bank)
-            if (auto* density = gl.externs().texture(0x58, bank * 8).resource)
+            if (auto* density = gl.externs().texture(nim::ext::shafts(direct_layout), bank * 8).resource)
                 save(bank ? "lighting-shaft-density-far.bin" : "lighting-shaft-density-near.bin",
                      gpu.read_texture(density, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, 8));
         if (auto* slices = gl.externs().texture(ext::Transparent, 0x50).resource)
@@ -1903,7 +1904,7 @@ int run(int argc, char** argv) {
             }
             if (lp.sky_ambient || gl.cubemaps_drawn()) {
                 const auto* packed_ao = gl.material_occlusion();
-                if (!packed_ao || ext.texture(0x5D, 0x00).resource != packed_ao || packed_ao == gl.ambient_occlusion())
+                if (!packed_ao || ext.texture(direct_layout ? 0x5C : 0x5D, 0x00).resource != packed_ao || packed_ao == gl.ambient_occlusion())
                     throw std::runtime_error("Cubemaps are not reading the current material AO");
                 const auto source = gpu.read_texture(gb.rt[2].Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, 4);
                 const auto material = gpu.read_texture(gl.material_occlusion(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, 1);
@@ -1939,7 +1940,7 @@ int run(int argc, char** argv) {
                 if (pixels.size() != plane * vd.DepthOrArraySize * 8) throw std::runtime_error("Incomplete froxel volume readback");
                 const auto* data = reinterpret_cast<const uint16_t*>(pixels.data());
                 float previous_min = 1;
-                const bool no_interior = !lp.authored_interior_fog || ext.get_v(81, 0x10) == float4{};
+                const bool no_interior = !lp.authored_interior_fog || ext.get_v(direct_layout ? 80 : 81, 0x10) == float4{};
                 for (uint32_t z = 0; z < vd.DepthOrArraySize; ++z) {
                     float slice_min = 1;
                     for (size_t xy = 0; xy < plane; ++xy) {
@@ -2012,7 +2013,7 @@ int run(int argc, char** argv) {
             if (gl.volumetrics_drawn()) {
                 const bool expect_shaft_density = lp.shaft_fog_density && lp.froxel_fog && !camera.ortho;
                 for (uint32_t bank = 0; bank < 2; ++bank) {
-                    const auto view = ext.texture(0x58, bank * 8);
+                    const auto view = ext.texture(nim::ext::shafts(direct_layout), bank * 8);
                     if (bool(view.resource) != expect_shaft_density)
                         throw std::runtime_error("Shaft density did not follow the froxel setting");
                     if (!view.resource) continue;
@@ -2087,7 +2088,7 @@ int run(int argc, char** argv) {
             scene.render_gbuffer(gpu, gpu.immediate(), gb, vm);
             render_game(gpu.immediate());
             gpu.flush();
-            if (lp.froxel_fog && gl.externs().get_v(0x65, 0x20)[3] != 0)
+            if (lp.froxel_fog && gl.externs().get_v(direct_layout ? 0x64 : 0x65, 0x20)[3] != 0)
                 throw std::runtime_error("Froxel history was reused after resize");
             verify_lut(vm);
             const auto depth = gl.externs().texture(ext::Deferred, 0x98);
@@ -2109,7 +2110,7 @@ int run(int argc, char** argv) {
         }
         if (lp.froxel_fog && lp.froxel_temporal) {
             constexpr auto read = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
-            constexpr uint8_t froxel = 0x65;
+            const uint8_t froxel = direct_layout ? 0x64 : 0x65;
             auto frame_density = [&](const View& camera, bool history, bool expect_history) {
                 gpu.begin_frame(0);
                 lp.froxel_temporal = history;
@@ -2175,7 +2176,7 @@ int run(int argc, char** argv) {
             if (max_delta > 1) throw std::runtime_error(std::format("TAA retained old exposure: max channel difference {}", max_delta));
             std::println("verified TAA history: exact one-stop change matches current tonemap (max 8-bit delta {})", max_delta);
             render_exposure(true, 2.0f * std::sqrt(2.0f));
-            const float remaining_weight = gl.externs().get_f(0x6A, 0x04);
+            const float remaining_weight = gl.externs().get_f(direct_layout ? 0x69 : 0x6A, 0x04);
             if (std::abs(remaining_weight - 0.46f) > 0.0001f)
                 throw std::runtime_error("Half-stop exposure change did not reduce TAA history weight");
             std::println("verified TAA history weight after half a stop: {}", remaining_weight);

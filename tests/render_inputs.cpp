@@ -6,6 +6,10 @@
 #include <stdexcept>
 using namespace nim;
 int main() {
+    static_assert(ext::grid_shadow(true) == 66 && ext::grid_shadow(false) == 67);
+    static_assert(ext::distortion(true) == 75 && ext::distortion(false) == 76);
+    static_assert(ext::shafts(true) == 87 && ext::shaft_filter(true) == 88);
+    static_assert(ext::shafts(false) == 88 && ext::shaft_filter(false) == 89);
     int failures = 0;
     auto check = [&](bool ok, const char* what) { if (!ok) { std::fprintf(stderr, "%s\n", what); ++failures; } };
     {

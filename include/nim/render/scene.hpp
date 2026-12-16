@@ -442,7 +442,7 @@ public:
     void set_material_frame(float seconds, float delta_seconds = 0);
     void set_material_time_of_day(float day_fraction) { material_time_of_day_ = day_fraction; }
     // The engine exposure scale (extern 1 +0x1C) the emissive materials read: GameLighting::exposure().
-    void set_exposure(float scale) { material_exposure_ = scale; }
+    void set_exposure(float scale, float emissive_gain = 1) { material_exposure_ = scale; material_emissive_gain_ = emissive_gain; }
     void set_render_inputs(const ExternStore& inputs);
     size_t item_count() const { return items_.size(); }
     void set_channels(const ChannelValues& values) { channel_overrides_ = values; ++shadow_generation_; ++static_shadow_generation_; }
@@ -540,7 +540,7 @@ private:
     const RainOcclusion* rain_ = nullptr;
     ChannelValues channel_overrides_;
     ChannelValues channel_defaults_;
-    float material_time_ = 0, material_delta_ = 0, material_exposure_ = 1;
+    float material_time_ = 0, material_delta_ = 0, material_exposure_ = 1, material_emissive_gain_ = 1;
     float material_time_of_day_ = 0.5f;
     std::unordered_map<uint64_t, D3D12_GPU_VIRTUAL_ADDRESS> material_addresses_;
     // update_materials' per-call working sets, kept between frames so they are not reallocated.
@@ -787,7 +787,7 @@ struct LightingParams {
     float exposure = 1.0f;
     float sun_azimuth = 0.9f, sun_elevation = 0.75f;  // radians
     float sun_intensity = 3.2f;
-    V3 sun_color{1.0f, 0.95f, 0.88f};
+    V3 sun_color{1.0f, 1.0f, 1.0f};
     float sky_intensity = 1.0f;
     V3 sky_top{0.42f, 0.55f, 0.75f}, sky_horizon{0.80f, 0.82f, 0.84f}, ground{0.28f, 0.26f, 0.24f};
     V3 background_top{0.20f, 0.21f, 0.23f}, background_bottom{0.11f, 0.11f, 0.12f};

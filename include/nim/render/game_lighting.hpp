@@ -24,6 +24,12 @@ namespace ext {
 constexpr uint8_t Frame = 1, View = 2, Deferred = 3, DeferredLight = 4, Atmosphere = 7, RigidModel = 8,
                   Particle = 27, Postprocess = 38, Transparent = 40, GlobalLighting = 42, ShadowMask = 43,
                   VolumeFog = 50;
+// Engine blocks referenced by both the producers and consumers of these passes.
+// Only the verified IDs move. In particular, ShadowMask remains at 43.
+constexpr uint8_t grid_shadow(bool direct) { return direct ? 66 : 67; }
+constexpr uint8_t distortion(bool direct) { return direct ? 75 : 76; }
+constexpr uint8_t shafts(bool direct) { return direct ? 87 : 88; }
+constexpr uint8_t shaft_filter(bool direct) { return direct ? 88 : 89; }
 }
 
 // Per-draw extern values over a shared ExternStore: the 4-byte words a light volume writes before
@@ -479,7 +485,7 @@ public:
     struct TransparentReflection {
         ID3D12Resource* cube = nullptr;
         ID3D12Resource* secondary = nullptr;
-        std::array<float4, 37> constants{};
+        std::array<float4, 39> constants{};
     };
     // Probe index zero means sky. Other indices belong to the current map or preview.
     size_t transparent_probe_at(V3 position) const;
@@ -672,8 +678,8 @@ private:
         float max_mip = 0;      // the specular cube's last mip
         bool squared = false;   // specular cube stored gamma-2 (UNORM): the PS squares its samples
     };
-    // The engine keeps two mips of a specular cube on disc and GGX-filters the rest at load with
-    // its cubemap_face_filter_ggx pipeline; this does the same for the cubes not filtered yet.
+    void bind_probe_views(Gpu& gpu, const CubemapVolume& cv, std::array<float4, 32>& constants);
+    // Generate the roughness chain using cubemap_face_filter_ggx.
     void filter_specular_cubes(PackageManager& pm, Gpu& gpu, std::span<const uint32_t> tags);
     std::unique_ptr<GamePipeline> cube_filter_;
     std::unordered_map<uint32_t, ComPtr<ID3D12Resource>> filtered_cubes_;  // by specular tag

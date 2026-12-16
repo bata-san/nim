@@ -75,6 +75,15 @@ speed, and live object-channel controls; changing a channel does not reload the 
 Entity channel initial constants and large material-variant tables are also read.
 See [current progress](docs/PROGRESS.md) for rendering changes, validation commands and remaining shader limitations.
 
+**Textures** lists package images independently of the model pages. Filter by tag, click to
+inspect, use the arrow keys to browse, and press Esc to return. Toggle Alpha to inspect masks.
+The slider selects a cube face or volume slice. Clicking the enlarged image's tag copies it.
+
+Model previews use a neutral luminance conversion of Sergej Majboroda’s
+[Studio Small 09](https://polyhaven.com/a/studio_small_09) ([CC0](https://polyhaven.com/license)).
+To regenerate the embedded environment from the 2K HDR download with NumPy and OpenCV,
+run `python tools/re/bake_studio.py studio_small_09_2k.hdr`. Map lighting uses the installed assets.
+
 ## Command line
 
 The Steam install is detected automatically; otherwise pass `--install <Marathon dir>`.

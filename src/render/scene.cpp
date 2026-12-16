@@ -631,6 +631,7 @@ void StaticMeshScene::set_render_inputs(const ExternStore& inputs) {
     if (!material_externs_) throw std::runtime_error("No scene is loaded");
     *material_externs_ = inputs;
     global_base_ = inputs.channels;
+    if (inputs.has(ext::Frame, 0x28, 4)) material_emissive_gain_ = inputs.get_f(ext::Frame, 0x28);
     if (inputs.has(ext::Frame, 0x10, 4)) material_time_of_day_ = inputs.get_f(ext::Frame, 0x10);
 }
 
@@ -3313,6 +3314,7 @@ void StaticMeshScene::update_materials(Gpu& gpu, uint32_t w, uint32_t h, const V
     ext.set(ext::Frame, 0x10, frame_inputs ? frame_inputs->get_f(ext::Frame, 0x10) : material_time_of_day_);
     ext.set(ext::Frame, 0x14, material_delta_);
     ext.set(ext::Frame, 0x1C, material_exposure_);
+    ext.set(ext::Frame, 0x28, frame_inputs ? frame_inputs->get_f(ext::Frame, 0x28) : material_emissive_gain_);
     estimate_engine_frame(ext, material_time_, material_delta_);
     if (global_values_.size() == global_base_.size() && !global_values_.empty()) {
         ext.channels = global_values_;
@@ -5138,7 +5140,7 @@ void StaticMeshScene::render_distortion(Gpu& gpu, ID3D12GraphicsCommandList* cl,
     ext.copy_block_from(ext::Atmosphere, inputs);
     ext.copy_block_from(ext::Transparent, inputs);
     ext.copy_block_from(ext::Deferred, inputs);
-    ext.copy_block_from(0x4C, inputs);
+    ext.copy_block_from(ext::distortion(direct_materials_), inputs);
     update_materials(gpu, w, h, vm, kStageDistortion, &inputs);
     draw_items(gpu, cl, kStageDistortion, w, h, vm, false);
     for (size_t i : distortion_items_) distortion_draws_ += item_instances(items_[i]);

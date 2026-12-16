@@ -115,7 +115,9 @@ size_t bits_per_pixel(uint32_t f) {
     case 10: case 11: case 12: case 13: case 14: case 16: case 17: case 18: return 64;
     case 71: case 72: case 80: case 81: return 4;  // BC1, BC4
     case 74: case 75: case 77: case 78: case 83: case 84: case 95: case 96: case 98: case 99: return 8;  // BC2/3/5/6/7
-    case 56: case 57: case 59: case 61: return f == 61 ? 8 : 16;
+    case 48: case 49: case 50: case 51: case 52: case 53: case 54: case 55: case 56:
+    case 57: case 58: case 59: case 85: case 86: case 115: return 16;
+    case 60: case 61: case 62: case 63: case 64: return 8;
     case 65: return 8;
     default: return 32;
     }
@@ -815,6 +817,78 @@ IndexBuffer load_index_buffer(PackageManager& pm, TagHash header) {
     return ib;
 }
 
+void unpack_texture_mips(Texture& t, std::span<const uint8_t> tail) {
+    if (!tail.empty()) t.data.insert(t.data.end(), tail.begin(), tail.end());
+    const size_t layers = std::max<size_t>(1, t.array_size);
+    const size_t bpp = bits_per_pixel(t.dxgi_format);
+    size_t stride = 0;
+    std::array<size_t, 16> offsets{};
+    uint16_t covered = 0;
+    for (unsigned m = 0; m < t.mip_count && m < offsets.size(); ++m) {
+        const size_t w = std::max(1, t.width >> m), h = std::max(1, t.height >> m);
+        const size_t bytes = is_block_compressed(t.dxgi_format)
+            ? ((w + 3) / 4) * ((h + 3) / 4) * bpp * 2 : w * h * bpp / 8;
+        const size_t size = bytes * std::max(1, t.depth >> m);
+        if (stride + size > t.data.size() / layers) break;
+        offsets[covered++] = stride;
+        stride += size;
+    }
+    if (!covered) throw std::runtime_error("Texture data does not cover the first mip");
+    t.mip_count = covered;
+    if (layers == 1 || covered == 1) return;
+    std::vector<uint8_t> ordered(stride * layers);
+    for (unsigned m = 0; m < covered; ++m) {
+        const size_t size = (m + 1 < covered ? offsets[m + 1] : stride) - offsets[m];
+        for (size_t layer = 0; layer < layers; ++layer)
+            std::memcpy(ordered.data() + layer * stride + offsets[m],
+                        t.data.data() + offsets[m] * layers + layer * size, size);
+    }
+    t.data.swap(ordered);
+}
+
+Texture texture_slice(const Texture& src, unsigned layer, unsigned max_dim) {
+    const unsigned depth = std::max<unsigned>(1, src.depth);
+    const unsigned layers = std::max<unsigned>(1, src.array_size);
+    if (!src.width || !src.height || !src.mip_count || src.mip_count > 16 ||
+        (depth > 1 && layers > 1) || layer >= std::max(depth, layers))
+        throw std::runtime_error("Invalid image slice");
+    Texture out;
+    out.dxgi_format = src.dxgi_format;
+    const bool bc = is_block_compressed(src.dxgi_format);
+    const size_t bits = bits_per_pixel(src.dxgi_format);
+    size_t stride = 0, offset = 0, bytes = 0;
+    for (unsigned m = 0; m < src.mip_count; ++m) {
+        const size_t w = std::max(1, src.width >> m), h = std::max(1, src.height >> m);
+        const size_t size = bc ? ((w+3)/4)*((h+3)/4)*bits*2 : w*h*bits/8;
+        if (!m || (max_dim && depth == 1 && std::max(out.width, out.height) > max_dim &&
+                   (!bc || !(w % 4 || h % 4)))) {
+            out.width = uint16_t(w);
+            out.height = uint16_t(h);
+            offset = stride;
+            bytes = size;
+        }
+        stride += size * std::max(1u, depth >> m);
+    }
+    offset += layer * (depth > 1 ? bytes : stride);
+    if (offset + bytes > src.data.size()) throw std::runtime_error("Truncated image slice");
+    const auto* data = src.data.data() + offset;
+    // UI art and volume slices often have no mip chain. Bound their thumbnail uploads too.
+    unsigned step = 1;
+    if (!bc && max_dim)
+        while (std::max(out.width, out.height) / step > max_dim) step *= 2;
+    if (step == 1) out.data.assign(data, data + bytes);
+    else {
+        const size_t pitch = out.width * bits / 8;
+        out.width = uint16_t(std::max(1u, out.width / step));
+        out.height = uint16_t(std::max(1u, out.height / step));
+        out.data.resize(out.width * out.height * (bits / 8));
+        for (unsigned y = 0; y < out.height; ++y)
+            for (unsigned x = 0; x < out.width; ++x)
+                std::memcpy(out.data.data() + (y*out.width+x)*(bits/8), data+y*step*pitch+x*step*(bits/8), bits/8);
+    }
+    return out;
+}
+
 Texture load_texture(PackageManager& pm, TagHash header) {
     auto h = pm.read(header);
     BinaryReader r(h);
@@ -836,22 +910,19 @@ Texture load_texture(PackageManager& pm, TagHash header) {
     while ((1u << full) <= smallest) ++full;
     t.mip_count = std::max<uint16_t>(1, std::min<uint16_t>(full, mips_hint ? mips_hint : 1));
 
-    // The large buffer, when present, holds the complete mip chain; otherwise the data entry does.
-    if (!large.is_none() && pm.entry(large)) t.data = pm.read(large);
-    else t.data = pm.read(TagHash(pm.entry(header)->reference));
-
-    // Trim the mip count to what the data actually covers.
-    size_t bpp = bits_per_pixel(t.dxgi_format), total = 0;
-    uint16_t covered = 0;
-    for (uint16_t m = 0; m < t.mip_count; ++m) {
-        size_t w = std::max(1, t.width >> m), hh = std::max(1, t.height >> m);
-        size_t sz = is_block_compressed(t.dxgi_format) ? ((w + 3) / 4) * ((hh + 3) / 4) * bpp * 2
-                                                        : w * hh * bpp / 8;
-        if (total + sz * t.array_size * t.depth > t.data.size()) break;
-        total += sz * t.array_size * t.depth;
-        covered++;
-    }
-    t.mip_count = std::max<uint16_t>(1, covered);
+    // Streaming packages can split the first few levels from the resident tail.
+    // The header gives the combined byte count. Never append a duplicate resident copy.
+    if (!large.is_none() && pm.entry(large)) {
+        t.data = pm.read(large);
+        if (t.data.size() < r.u32_at(0)) {
+            const auto tail = pm.read(TagHash(pm.entry(header)->reference));
+            if (t.data.size() + tail.size() == r.u32_at(0)) {
+                unpack_texture_mips(t, tail);
+                return t;
+            }
+        }
+    } else t.data = pm.read(TagHash(pm.entry(header)->reference));
+    unpack_texture_mips(t);
     return t;
 }
 
@@ -894,6 +965,8 @@ Texture load_texture(PackageManager& pm, TagHash header, uint32_t max_dim) {
         first = uint16_t(small_first);
     } else if (!large.is_none() && pm.entry(large)) {
         data = pm.read(large);
+        if (small_first >= 0 && data.size() + small.size() == r.u32_at(0))
+            data.insert(data.end(), small.begin(), small.end());
     } else {
         data = std::move(small);
     }

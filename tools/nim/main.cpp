@@ -36,6 +36,7 @@
 #include "backends/imgui_impl_dx12.h"
 #include "backends/imgui_impl_win32.h"
 
+#include "texture_browser.hpp"
 #include <shellapi.h>
 #include <shobjidl.h>
 #include <wincodec.h>
@@ -658,6 +659,7 @@ struct Catalog {
     std::mutex mutex;
     std::string status = ui::tr(ui::S::Preparing);
     std::atomic<bool> meshes_ready{false}, strings_ready{false}, dialogue_ready{false}, codex_ready{false}, movies_ready{false}, done{false};
+    std::vector<TagHash> images;
     std::vector<MeshEntry> meshes;
     std::vector<PackageGroup> packages;  // packages that hold static meshes
     std::vector<MeshEntry> dynamics;     // dynamic models (entity meshes)
@@ -684,6 +686,8 @@ void load_catalog(fs::path install, Catalog* cat) {
             PackageGroup g{info.pkg_id, info.name, {}}, dg{info.pkg_id, info.name, {}};
             for (uint32_t i = 0; i < p.entries().size(); ++i) {
                 const Entry& e = p.entries()[i];
+                if (e.type == 32 && e.subtype >= 1 && e.subtype <= 3)
+                    cat->images.push_back(TagHash::make(info.pkg_id, uint16_t(i)));
                 if (e.type != 8) continue;
                 if (e.reference == kClassStaticMesh) {
                     g.meshes.push_back(uint32_t(meshes.size()));
@@ -854,7 +858,10 @@ private:
             params.entity_preview = preview;
             params.auto_exposure = params.temporal_aa = false;
             lighting.prepare_frame(gpu, gb, params);
-            scene.set_exposure(lighting.exposure());
+            scene.set_exposure(lighting.exposure(), params.emissive_gain);
+            scene.set_global_channel_values(lighting.externs().channels);
+            scene.set_global_channels(lighting.world_channels());
+            scene.set_material_time_of_day(lighting.time_of_day(params));
             scene.render_gbuffer(gpu, cl, gb, view);
             GameLighting::TransparentFn transparent;
             if (scene.has_transparent()) transparent = [&](ID3D12GraphicsCommandList* c, D3D12_CPU_DESCRIPTOR_HANDLE hdr) {
@@ -1595,7 +1602,7 @@ struct Camera {
 enum class Engine : int { Game };
 
 // The pages of the navigation rail. Every page is always reachable from the rail.
-enum Tab : int { TabHome, TabFind, TabSettings, TabStatics, TabEntities, TabMaps, TabText, TabDialogue, TabMovies, TabCodex, TabPackages, TabLog, TabCount };
+enum Tab : int { TabHome, TabFind, TabSettings, TabStatics, TabEntities, TabMaps, TabText, TabDialogue, TabMovies, TabCodex, TabPackages, TabLog, TabTextures, TabCount };
 struct TabInfo { uint32_t icon; ui::S name; ui::S desc; };
 constexpr TabInfo kTabs[TabCount] = {
     {ico::Home, ui::S::NavHome, ui::S::DescHome},
@@ -1610,6 +1617,7 @@ constexpr TabInfo kTabs[TabCount] = {
     {ico::Codex, ui::S::NavCodex, ui::S::DescCodex},
     {ico::Packages, ui::S::NavPackages, ui::S::DescPackages},
     {ico::Log, ui::S::NavLog, ui::S::DescLog},
+    {0xE91B, ui::S::NavTextures, ui::S::DescTextures},
 };
 
 struct Thumb {
@@ -1624,6 +1632,7 @@ struct Thumb {
 class App {
 public:
     Gpu gpu;
+    TextureBrowser images;
     fs::path install;
     std::unique_ptr<PackageManager> pm;
     std::vector<std::vector<InputElement>> layouts;
@@ -1680,7 +1689,7 @@ public:
     bool game_ready = false;
     Engine engine = Engine::Game;
     std::string render_error, lighting_error;
-    LightingParams light{.vignette = true, .depth_of_field = true, .emissive_gain = 1.35f, .output_gamma = 0.85f};
+    LightingParams light{};
     Camera cam;
     uint32_t view_w = 0, view_h = 0;
     bool viewport_visible = false;
@@ -1866,6 +1875,7 @@ public:
             if (p->packages().empty()) throw std::runtime_error(ui::tr(ui::S::ErrPackagesMissing));
             p->build_hash64_index();
             layouts = load_input_layouts(*p);
+            if (pm) { gpu.wait_idle(); images = {}; }
             pm = std::move(p);
             install = dir;
             info(ui::trf(ui::S::LogInstallOpened, to_utf8(dir.wstring()), pm->packages().size()));
@@ -3169,7 +3179,7 @@ public:
             if (game_ready) {
                 if (game_view) game_lighting.prepare_frame(gpu, gb, frame_light);
                 else game_lighting.update_global_channels(light);
-                scene.set_exposure(game_view ? game_lighting.exposure() : light.exposure);
+                scene.set_exposure(game_view ? game_lighting.exposure() : light.exposure, light.emissive_gain);
                 scene.set_global_channel_values(game_lighting.externs().channels);
                 scene.set_global_channels(game_lighting.world_channels());
                 scene.set_material_time_of_day(game_lighting.time_of_day(light));
@@ -3488,6 +3498,10 @@ public:
         case TabMaps: maps_tab(); break;
         case TabText: strings_tab(); break;
         case TabDialogue: dialogue_tab(); break;
+        case TabTextures:
+            if (catalog && catalog->meshes_ready) images.draw(gpu, *pm, catalog->images, sc);
+            else loading_state(ui::tr(ui::S::Loading));
+            break;
         case TabMovies: movies_tab(); break;
         case TabCodex: codex_tab(); break;
         case TabPackages: packages_tab(); break;
@@ -3519,6 +3533,7 @@ public:
         nav_item(TabMaps);
         nav_item(TabEntities);
         nav_item(TabStatics);
+        nav_item(TabTextures);
         nav_gap();
         nav_item(TabDialogue);
         nav_item(TabCodex);
@@ -6256,7 +6271,7 @@ int run_renderer(const std::wstring& cmdline, float scale, RecoveryView& recover
             app->tab = e && e->reference == kClassDynamicModel ? TabEntities : TabStatics;
         }
     }
-    // NIM_PAGE=<page number 0..11> opens that page first (for headless screenshots of the layout).
+    // NIM_PAGE=<page number 0..12> opens that page first (for headless screenshots of the layout).
     if (const char* page = std::getenv("NIM_PAGE"); page && *page) {
         const int t = std::atoi(page);
         if (t >= 0 && t < TabCount) app->tab = Tab(t);

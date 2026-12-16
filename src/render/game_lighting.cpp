@@ -100,7 +100,7 @@ void write_srv(ID3D12Device* dev, ID3D12Resource* r, DXGI_FORMAT fmt, BindingKin
     case BindingKind::TextureCube:
         sd.ViewDimension = D3D12_SRV_DIMENSION_TEXTURECUBE;
         sd.TextureCube.MostDetailedMip = UINT(first);  // a cube view's first mip (filter source chains)
-        sd.TextureCube.MipLevels = UINT(-1);
+        sd.TextureCube.MipLevels = elements ? elements : UINT(-1);
         break;
     case BindingKind::TextureCubeArray:
         sd.ViewDimension = D3D12_SRV_DIMENSION_TEXTURECUBEARRAY;
@@ -1202,12 +1202,14 @@ cbuffer P : register(b0) {
     float3 up;          float inv_w;
     float3 sky_top;     float inv_h;
     float3 sky_horizon; float sky_intensity;
-    float3 ground;      float pad0;
+    float3 ground;      float studio_exposure;
     float3 bg_top;      float pad1;
     float3 bg_bottom;   float pad2;
 };
 Texture2D<float>  depth : register(t0);
 Texture2D<float4> g1 : register(t1);
+TextureCube<float4> studio : register(t2);
+SamplerState studio_sampler : register(s0);
 
 float4 vs_main(uint id : SV_VertexID) : SV_Position {
     float2 uv = float2((id << 1) & 2, id & 2);
@@ -1237,6 +1239,8 @@ float4 ps_ibl(float4 pos : SV_Position) : SV_Target {
 // Background where nothing was drawn (linear, before the game's final_combine).
 float4 ps_background(float4 pos : SV_Position) : SV_Target {
     if (depth.Load(int3(pos.xy, 0)) > 0) discard;
+    if (studio_exposure > 0)
+        return float4((0.18 + 0.35 * studio.SampleLevel(studio_sampler, view_ray(pos), 5).rgb) * studio_exposure, 1);
     return float4(lerp(bg_top, bg_bottom, pos.y * inv_h), 1);
 }
 )";
@@ -1383,7 +1387,7 @@ struct ViewerEnvConstants {
     V3 up; float inv_w;
     V3 sky_top; float inv_h;
     V3 sky_horizon; float sky_intensity;
-    V3 ground; float pad0;
+    V3 ground; float studio_exposure;
     V3 bg_top; float pad1;
     V3 bg_bottom; float pad2;
 };
@@ -1596,7 +1600,17 @@ void GameLighting::init(PackageManager& pm, Gpu& gpu) {
         params[1].DescriptorTable = {1, &range};
         params[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
         D3D12_ROOT_SIGNATURE_DESC rsd{2, params, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE};
+        D3D12_STATIC_SAMPLER_DESC studio_sampler{};
+        studio_sampler.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
+        studio_sampler.AddressU = studio_sampler.AddressV = studio_sampler.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+        studio_sampler.ComparisonFunc = D3D12_COMPARISON_FUNC_ALWAYS;
+        studio_sampler.MaxLOD = D3D12_FLOAT32_MAX;
+        studio_sampler.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+        range.NumDescriptors = 3;
+        rsd.NumStaticSamplers = 1;
+        rsd.pStaticSamplers = &studio_sampler;
         env_rs_ = serialize(dev, rsd, "viewer environment root signature");
+        range.NumDescriptors = 2;
         auto vs = compile_viewer_env("vs_main", "vs_5_0");
         for (auto [entry, pso] : {std::pair{"ps_ibl", &env_ibl_pso_}, std::pair{"ps_background", &env_bg_pso_}}) {
             auto ps = compile_viewer_env(entry, "ps_5_0");
@@ -1688,7 +1702,7 @@ void GameLighting::resize(Gpu& gpu, uint32_t w, uint32_t h, uint32_t out_w, uint
     clear_owned(ext::Transparent, 0x48, vol_blurred_[0].Get());
     clear_owned(ext::Transparent, 0x50, vol_intensity_.Get());
     for (uint32_t bank = 0; bank < shaft_density_.size(); ++bank)
-        clear_owned(0x58, bank * 8, shaft_density_[bank].Get());
+        clear_owned(ext::shafts(direct_resources_), bank * 8, shaft_density_[bank].Get());
     for (uint32_t offset : {0u, 8u, 0x10u}) clear_owned(ext::ShadowMask, offset, shadow_mask_.Get());
     distortion_.Reset();
     distortion_depth_.Reset();
@@ -2013,7 +2027,7 @@ void GameLighting::fill_externs(GBuffer& gb, const ViewMatrices& vm, const Light
     // light buffers are not occluded twice.
     const float light_buf_ao = ssao && apply_ssao_.loaded() ? 0.0f : 1.0f;
     ext_.estimate(ext::GlobalLighting, 0xD0, float4{1, light_buf_ao, 0, 0}, chosen);  // sun/ambient & light-buffer occlusion
-    // The global channels were reset this frame (update_global_channels).
+    // Global channels have already been published to the material passes.
     if (atm_.valid && p.atmosphere) {
         // A map: the sun and the hemisphere ambient are the global channels (sun_color x
         // sun_intensity, up / down_ambient_color x intensity, their sharpness), in the order the
@@ -2039,18 +2053,6 @@ void GameLighting::fill_externs(GBuffer& gb, const ViewMatrices& vm, const Light
     ext_.estimate(ext::GlobalLighting, 0x70, v4(p.sky_top * ka, 0), viewer_light);
     ext_.estimate(ext::GlobalLighting, 0x80, v4(p.ground * ka, 0), viewer_light);
     ext_.estimate(ext::GlobalLighting, 0x90, float4{0.35f, 0.35f, 0, 0}, chosen);  // up / down sharpness
-    ext_.set_channel("skybox_sun_color", v4(p.sun_color, 1));
-    ext_.set_channel("skybox_sun_intensity", float4{p.sun_intensity * 4.0f, 0, 0, 0});
-    ext_.set_channel("sun_atmosphere_direction", v4(sun_dir, 0));
-    ext_.set_channel("skybox_up_ambient_color", v4(p.sky_top, 1));
-    ext_.set_channel("skybox_up_ambient_intensity", float4{ka, 0, 0, 0});
-    ext_.set_channel("skybox_down_ambient_color", v4(p.ground, 1));
-    ext_.set_channel("skybox_down_ambient_intensity", float4{ka, 0, 0, 0});
-    ext_.note_estimate("global channels skybox_sun_* / skybox_*_ambient_*", viewer_light);
-    if (ext_.channels.size() > 130) {
-        ext_.channels[130] = {1, 0, 0, 0};  // scales the hemisphere ambient (cb0 60 / 62) in the shading pass
-        ext_.note_estimate("global channel 130 = 1 (near-field ambient strength)", chosen);
-    }
     if (!ext_.zero_policy(ext::GlobalLighting))
         ext_.zero_when_missing(ext::GlobalLighting, "global lighting value with no known meaning: zero");
 }
@@ -2112,10 +2114,24 @@ const std::vector<float4>& GameLighting::update_global_channels(const LightingPa
         }
     }
     ext_.world_channels = global_overrides_;
-    if (atm_.valid) {
-        if (time_of_day_slot_ >= 0)
-            ext_.world_channels.try_emplace(uint32_t(time_of_day_slot_), time_of_day(p));
-        if (p.atmosphere) ext_.set_channel("sun_atmosphere_direction", v4(sun_toward(p), 0));
+    if (atm_.valid && time_of_day_slot_ >= 0)
+        ext_.world_channels.try_emplace(uint32_t(time_of_day_slot_), time_of_day(p));
+    // Materials, probe relighting and fog must see the same sun before the first draw.
+    const V3 sun_dir = sun_toward(p);
+    ext_.set_channel("sun_light_direction", v4(sun_dir, 0));
+    ext_.set_channel("sun_atmosphere_direction", v4(sun_dir, 0));
+    if (!atm_.valid || !p.atmosphere) {
+        constexpr std::string_view viewer_light = "viewer light set-up (no map lighting loaded)";
+        const float ka = p.entity_preview ? 0.0f : 4.0f * p.sky_intensity;
+        ext_.set_channel("skybox_sun_color", v4(p.sun_color, 1));
+        ext_.set_channel("skybox_sun_intensity", float4{p.sun_intensity * 4.0f, 0, 0, 0});
+        ext_.set_channel("skybox_up_ambient_color", v4(p.sky_top, 1));
+        ext_.set_channel("skybox_up_ambient_intensity", float4{ka, 0, 0, 0});
+        ext_.set_channel("skybox_down_ambient_color", v4(p.ground, 1));
+        ext_.set_channel("skybox_down_ambient_intensity", float4{ka, 0, 0, 0});
+        ext_.note_estimate("global channels skybox_sun_* / skybox_*_ambient_*", viewer_light);
+        ext_.set_channel("global_ambient_intensity", float4{1, 0, 0, 0});
+        ext_.note_estimate("global_ambient_intensity = 1", viewer_light);
     }
     // day_night_state (world channel A12171A8): 217 of Outpost's lights, eight of its shadowing key
     // lights among them, scale their colour by it (colour x 19 x state). No script of the map sets it
@@ -2157,8 +2173,8 @@ void GameLighting::render(Gpu& gpu, ID3D12GraphicsCommandList* cl, GBuffer& gb, 
                           const DistortionFn& distortions, const OpaqueFxFn& opaque_fx) {
     if (!ready()) throw std::runtime_error("Original game lighting is unavailable");
     if (p.entity_preview)
-        ext_.note_estimate("entity preview: orbit_goliath_013b room probe near the origin",
-                           "the isolated asset does not store a location; it is previewed in the authored interior probe");
+        ext_.note_estimate("entity preview: Poly Haven Studio Small 09 (neutral HDR)",
+                           "viewer lighting: studio mean 0.85, softened neutral backdrop, cosine-weighted ambient cube and native GGX roughness filter");
     const bool shadowed = shadow && shadow->valid && shadow->depth;
     ProfileScope ps_setup("frame.light.setup");
     fill_externs(gb, vm, p, shadowed);
@@ -2220,6 +2236,16 @@ void GameLighting::render(Gpu& gpu, ID3D12GraphicsCommandList* cl, GBuffer& gb, 
     ec.sky_top = p.sky_top; ec.inv_h = 1.0f / float(h_);
     ec.sky_horizon = p.sky_horizon; ec.sky_intensity = p.sky_intensity;
     ec.ground = p.ground;
+    const auto env_table = gpu.transient_descriptors(3);
+    sd.Format = GBuffer::kDepthSrvFormat;
+    gpu.device()->CreateShaderResourceView(gb.depth.Get(), &sd, gpu.srv().cpu(env_table));
+    sd.Format = gb.rt[1]->GetDesc().Format;
+    gpu.device()->CreateShaderResourceView(gb.rt[1].Get(), &sd, gpu.srv().cpu(env_table + 1));
+    if (p.entity_preview && !cubemaps_.empty()) {
+        ec.studio_exposure = exposure_;
+        write_game_srv(gpu.device(), ExternStore::Tex{cubemaps_.front().specular.Get()}, BindingKind::TextureCube,
+                       gpu.srv().cpu(env_table + 2));
+    } else write_null_srv(gpu.device(), BindingKind::TextureCube, gpu.srv().cpu(env_table + 2));
     ec.bg_top = p.entity_preview ? V3{0.20f, 0.20f, 0.20f} : p.background_top;
     ec.bg_bottom = p.entity_preview ? V3{0.11f, 0.11f, 0.11f} : p.background_bottom;
     const auto ecb = gpu.dynamic(sizeof(ec));
@@ -2231,7 +2257,7 @@ void GameLighting::render(Gpu& gpu, ID3D12GraphicsCommandList* cl, GBuffer& gb, 
         ID3D12DescriptorHeap* heaps[] = {gpu.srv().heap()};
         cl->SetDescriptorHeaps(1, heaps);
         cl->SetGraphicsRootConstantBufferView(0, ecb.gpu);
-        cl->SetGraphicsRootDescriptorTable(1, gpu.srv().gpu(env_srv_));
+        cl->SetGraphicsRootDescriptorTable(1, gpu.srv().gpu(env_table));
         cl->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
         cl->DrawInstanced(3, 1, 0, 0);
     };
@@ -2403,12 +2429,12 @@ void GameLighting::render(Gpu& gpu, ID3D12GraphicsCommandList* cl, GBuffer& gb, 
         Gpu::barrier(cl, gb.rt[3].Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
     } else {
         env_pass(env_bg_pso_.Get(), hdr);
-        ext_.note_estimate("background gradient", "viewer environment (no map sky)");
+        if (!p.entity_preview) ext_.note_estimate("background gradient", "viewer environment (no map sky)");
     }
     const bool shafts_before_transparents = volumetrics && transparents && vol_intensity_;
     const bool shaft_fog = p.shaft_fog_density && froxels_on(p) && !vm.ortho;
-    ext_.set_texture(0x58, 0x00, nullptr);
-    ext_.set_texture(0x58, 0x08, nullptr);
+    ext_.set_texture(ext::shafts(direct_resources_), 0x00, nullptr);
+    ext_.set_texture(ext::shafts(direct_resources_), 0x08, nullptr);
     if (shafts_before_transparents) {
         ProfileScope ps_("frame.light.volumetrics");
         render_volumetrics(gpu, cl, gb, vm, hdr, scopes, true, shaft_fog, p.near_shaft_strength);
@@ -3028,12 +3054,13 @@ void GameLighting::set_lights(PackageManager& pm, Gpu& gpu, std::span<const MapL
                 for (size_t r = 0; r < ps.cbuffer_init.size(); ++r) {
                     const auto& v = ps.cbuffer_init[r];
                     if (v[0] < 0 && v[1] > 0 && v[2] == 0 && v[3] == 0) {
-                        local.grid_falloff = local.grid_falloff < 0 ? int(r) : -2;  // -2: ambiguous
+                        local.grid_falloff = local.grid_falloff == -1 ? int(r) : -2;  // -2: ambiguous
                     }
                 }
                 if (local.grid_falloff == -2) local.grid_falloff = -1;
+                // +0x180 is the diffuse weight. +0x190 is the separate fade applied by grid_lights.
                 const auto program = disassemble_tfx(ps.bytecode);
-                if (auto at = program.find(direct_resources_ ? "push_extern_float 04 64" : "push_extern_float 04 54"); at != std::string::npos)
+                if (auto at = program.find(direct_resources_ ? "push_extern_float 04 60" : "push_extern_float 04 54"); at != std::string::npos)
                     if (auto pop = program.find("pop_output ", at); pop != std::string::npos)
                         local.grid_weight = std::stoi(program.substr(pop + 11, 2), nullptr, 16);
             }
@@ -3566,7 +3593,7 @@ void GameLighting::pack_shaft_fog(Gpu& gpu, ID3D12GraphicsCommandList* cl, const
     for (uint32_t bank = 0; bank < shaft_density_.size(); ++bank) {
         auto* density = shaft_density_[bank].Get();
         Gpu::barrier(cl, density, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
-        ext_.set_texture(0x58, bank * 8, density);
+        ext_.set_texture(ext::shafts(direct_resources_), bank * 8, density);
     }
     ext_.note_estimate("shaft fog density: eight samples of local extinction from native atmosphere and interior transmittance",
                        "original producer unknown; estimate per kilometre from optical depth differences over the native 64 m radial bins");
@@ -3628,11 +3655,11 @@ void GameLighting::render_volumetrics(Gpu& gpu, ID3D12GraphicsCommandList* cl, G
     ext_.set(ext::Deferred, 0x00, shaft_depth_decode);  // the light march converts the depths back to device depth
     ext_.note_estimate("volumetrics clear depth: finite 1,000,000 m",
                        "finite far distance for the infinite viewer projection; shared with full-resolution linear depth");
-    constexpr uint8_t kVolumetricsPass = 0x58, kTemporal = 0x59;
+    const uint8_t kVolumetricsPass = ext::shafts(direct_resources_), kTemporal = ext::shaft_filter(direct_resources_);
     if (!ext_.zero_policy(kVolumetricsPass))
         ext_.zero_when_missing(kVolumetricsPass, "no froxel density input for the light shaft pass: use the authored base density");
     ext_.set(kVolumetricsPass, 0x10, 0.0f);
-    ext_.note_estimate("extern 88 +0x10 = 0 (march dither off)", "no temporal filter yet: an undithered march instead of temporal noise");
+    ext_.note_estimate("shaft pass +0x10 = 0 (march dither off)", "no temporal filter yet: an undithered march instead of temporal noise");
     if (!ext_.zero_policy(ext::Transparent))
         ext_.zero_when_missing(ext::Transparent, "transparent pass inputs (atmosphere volumes, coverage weight) not produced: zero");
     if (!ext_.zero_policy(ext::RigidModel)) ext_.zero_when_missing(ext::RigidModel, "rigid model value with no known meaning: zero");
@@ -3651,7 +3678,7 @@ void GameLighting::render_volumetrics(Gpu& gpu, ID3D12GraphicsCommandList* cl, G
     // lerp(fog colour (global channel 0x16), 1, weight * transmittance), the shaft's
     // attenuation by the atmosphere. Zero turned every shaft into the fog colour (about
     // 0.002, i.e. invisible); one leaves the attenuation to the froxels.
-    std::array<float4, 37> shaft_advanced{};
+    std::array<float4, 39> shaft_advanced{};
     shaft_advanced[7][3] = 1;
     ext_.note_estimate("light shaft transparent_advanced cb8[7].w = 1 (froxel transmittance weight)",
                        "engine-filled per-object value; read as the weight of the froxel transmittance in the shaft PS");
@@ -3842,7 +3869,7 @@ void GameLighting::render_volumetrics(Gpu& gpu, ID3D12GraphicsCommandList* cl, G
     ext_.set(ext::Postprocess, 0x60, float4{lw, lh, 1 / lw, 1 / lh});
     ext_.set(ext::Postprocess, 0xC0, float4{1, 1, 1, 1});
     ext_.set_texture(ext::Deferred, 0x98, linear_depth_.Get(), DXGI_FORMAT_R32G32_FLOAT);
-    ext_.note_estimate("volumetrics: upres added to HDR, scale 1 (extern 38 +0xC0), blur on (extern 89 +0xA0)", chosen);
+    ext_.note_estimate("volumetrics: upres added to HDR, scale 1 (extern 38 +0xC0), blur on (shaft filter +0xA0)", chosen);
     cl->OMSetRenderTargets(1, &hdr, FALSE, nullptr);
     vol_upres_.draw(gpu, cl, ext_, full_scopes);
 
@@ -3887,9 +3914,47 @@ void GameLighting::clear_cubemaps(Gpu& gpu) {
 }
 
 bool GameLighting::set_entity_preview(PackageManager& pm, Gpu& gpu) {
-    const auto authored = load_entity_preview_probes(pm);
-    std::vector<const MapCubemap*> probes;
-    for (const auto& probe : authored) probes.push_back(&probe);
+    // Private cache keys outside the package tag range. No game map is needed for a preview.
+    MapCubemap room;
+    room.specular = TagHash(1);
+    room.diffuse = TagHash(2);
+    room.rotation[3] = room.axes[15] = room.local_to_world[15] = 1;
+    room.probes = {2, 2, 2};
+    room.probe_params = {0, 0, 0.5f, 1};
+    room.unk30 = 1;
+    for (int axis = 0; axis < 3; ++axis) {
+        room.axes[axis * 5] = 1;
+        room.extents[axis] = room.hi[axis] = room.local_to_world[axis * 5] = 4096;
+        room.lo[axis] = -room.hi[axis];
+    }
+    if (!probe_textures_.contains(room.specular.value) || !probe_textures_.contains(room.diffuse.value)) {
+        const auto module = GetModuleHandleW(nullptr);
+        const auto resource = FindResourceW(module, MAKEINTRESOURCEW(401), MAKEINTRESOURCEW(10));
+        constexpr size_t side = 256, pixels = side * side * 6;
+        if (!resource || SizeofResource(module, resource) != (pixels + 7) * sizeof(uint16_t))
+            throw std::runtime_error("Missing or invalid studio HDR environment");
+        const auto data = static_cast<const uint16_t*>(LockResource(LoadResource(module, resource)));
+        if (!data) throw std::runtime_error("Cannot read the studio HDR environment");
+        auto make_studio = [&](bool cube) {
+            Texture t;
+            t.dxgi_format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+            t.width = cube ? side : 14;
+            t.height = cube ? side : 2;
+            t.depth = cube ? 1 : 2;
+            t.array_size = cube ? 6 : 1;
+            const size_t count = cube ? pixels : 14 * 2 * 2;
+            t.data.resize(count * 8);
+            for (size_t i = 0; i < count; ++i) {
+                const uint16_t y = data[cube ? 7 + i : i % 14 / 2];
+                const uint16_t rgba[]{y, y, y, 0x3C00}; // linear FP16, unit coverage
+                std::memcpy(t.data.data() + 8 * i, rgba, sizeof(rgba));
+            }
+            return gpu.texture(t, !cube);
+        };
+        probe_textures_[room.specular.value] = make_studio(true);
+        probe_textures_[room.diffuse.value] = make_studio(false);
+    }
+    const MapCubemap* probes[]{&room};
     set_cubemaps(pm, gpu, probes);
     ae_valid_ = taa_valid_ = false;
     ae_fence_ = {};
@@ -4092,6 +4157,17 @@ void GameLighting::set_cubemaps(PackageManager& pm, Gpu& gpu, std::span<const Ma
     }
 }
 
+// Both the opaque PS and the transparent light grid CS index the same cb11 views.
+void GameLighting::bind_probe_views(Gpu& gpu, const CubemapVolume& cv, std::array<float4, 32>& constants) {
+    if (!direct_resources_) return;
+    const auto descriptor = [&](ID3D12Resource* resource, BindingKind kind) {
+        return std::bit_cast<float>(game_resource_index(gpu, ExternStore::Tex{resource}, kind));
+    };
+    constants[29][0] = descriptor(cv.specular.Get(), BindingKind::TextureCube);
+    constants[30][0] = descriptor(cv.alpha.Get(), BindingKind::TextureCube);
+    constants[31][0] = descriptor(cv.diffuse.Get(), BindingKind::Texture3D);
+}
+
 void GameLighting::filter_specular_cubes(PackageManager& pm, Gpu& gpu, std::span<const uint32_t> tags) {
     if (tags.empty()) return;
     ID3D12Device* dev = gpu.device();
@@ -4171,7 +4247,7 @@ void GameLighting::filter_specular_cubes(PackageManager& pm, Gpu& gpu, std::span
             ext_.set(filter, 0xC8, roughness_mip);
             ext_.set(filter, 0xC4, last_mip);
             ext_.set(filter, 0xCC, source_size);
-            ext_.set_texture(filter, 0x108, source, DXGI_FORMAT_UNKNOWN, 0, 0, source_mip);
+            ext_.set_texture(filter, 0x108, source, DXGI_FORMAT_UNKNOWN, 0, source == target ? 1u : 0u, source_mip);
             const auto h = rtv(target, mip, f);
             cl->OMSetRenderTargets(1, &h, FALSE, nullptr);
             cl->RSSetViewports(1, &vp);
@@ -4194,22 +4270,25 @@ void GameLighting::filter_specular_cubes(PackageManager& pm, Gpu& gpu, std::span
                 if (rd.DepthOrArraySize != 6 || rd.Width != rd.Height) continue;
                 const uint32_t size = uint32_t(rd.Width);
                 const uint32_t mips = std::max(1, int(std::bit_width(size)) - 2);  // down to 4x4
-                // Source chain: mip 0 resampled from the stored cube, each further mip a bilinear
-                // half of the one above (the filter's copy path, roughness 0).
-                auto src = make(size, mips);
-                pass(cl, src.Get(), 0, size, raw.Get(), 0, 0, 1, float(size));
-                to_read(cl, src.Get(), 0, mips);
-                for (uint32_t m = 1; m < mips; ++m) {
-                    pass(cl, src.Get(), m, std::max(1u, size >> m), src.Get(), m - 1, 0, 1, float(size));
-                    to_read(cl, src.Get(), m, mips);
+                // GGX samples by LOD. Prefer the complete authored chain, building only
+                // missing levels when an older package contains a partial chain.
+                auto src = raw;
+                if (rd.MipLevels < mips) {
+                    src = make(size, mips);
+                    for (uint32_t m = 0; m < mips; ++m) {
+                        const bool stored = m < rd.MipLevels;
+                        pass(cl, src.Get(), m, std::max(1u, size >> m), stored ? raw.Get() : src.Get(),
+                             stored ? m : m - 1, 0, 1, float(size));
+                        to_read(cl, src.Get(), m, mips);
+                    }
+                    temps.push_back(src);
                 }
                 // The filtered chain the cubemap_apply PS samples by roughness.
                 auto dst = make(size, mips);
                 for (uint32_t m = 0; m < mips; ++m) {
-                    pass(cl, dst.Get(), m, std::max(1u, size >> m), src.Get(), 0, float(m), float(mips - 1), float(size));
+                    pass(cl, dst.Get(), m, std::max(1u, size >> m), src.Get(), 0, float(m), float(std::max(1u, mips - 1)), float(size));
                     to_read(cl, dst.Get(), m, mips);
                 }
-                temps.push_back(std::move(src));
                 filtered_cubes_[tags[i]] = std::move(dst);
             }
         } catch (...) {
@@ -4305,18 +4384,10 @@ void GameLighting::draw_cubemaps(Gpu& gpu, ID3D12GraphicsCommandList* cl, const 
             ps[19] = relit[0];
             ps[20] = relit[1];
             ext_.note_estimate("cubemap relighting cb11[19..20] from cubemap_bounce_scale, cubemap_relighting_sky_intensity, channel 8F552B79, sun_intensity / 10, sun_color and sun_light_direction; cb11[15].z = 2z, or 60 (2z - 1)^4 + 1 above 0.5",
-                "formula of the D2 engine's cubemap constant function (Alkahest); the Marathon PS reads the same slots, its engine code is not in game data. sun_light_direction is the channel's value (nim does not write the sun into it)");
+                "formula of the D2 engine's cubemap constant function (Alkahest); the Marathon PS reads the same slots, its engine code is not in game data. sun_light_direction follows the current frame sun");
         }
         try {
-            // The revised cubemap volume scope stores the engine's views in cb11[29..31].x.
-            if (direct_resources_) {
-                auto descriptor = [&](ID3D12Resource* resource, BindingKind kind) {
-                    return std::bit_cast<float>(game_resource_index(gpu, ExternStore::Tex{resource}, kind));
-                };
-                ps[29][0] = descriptor(cv.specular.Get(), BindingKind::TextureCube);
-                if (cv.alpha) ps[30][0] = descriptor(cv.alpha.Get(), BindingKind::TextureCube);
-                if (cv.diffuse) ps[31][0] = descriptor(cv.diffuse.Get(), BindingKind::Texture3D);
-            }
+            bind_probe_views(gpu, cv, ps);
             const auto vs_cb = upload(vs), ps_cb = upload(ps);
             const ScopeBufferFn volume_scopes = [&](ShaderStage stage, uint32_t reg) -> D3D12_GPU_VIRTUAL_ADDRESS {
                 if (reg == 11) return stage == ShaderStage::Vertex ? vs_cb : ps_cb;
