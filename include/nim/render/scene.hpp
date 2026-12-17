@@ -239,6 +239,8 @@ struct PreparedMesh {
     bool dynamic = false;  // dynamic model (entity mesh) rather than a static mesh
     bool direct_tfx = false;  // source package layout for build-specific asset tags
     bool no_drawable = false;  // dynamic model has no parts supported by the connected passes
+    std::optional<std::array<float4, 6>> decorator_decode;
+    bool inferred_material_row = false;
     bool inferred_dynamic_lod = false;  // alternates of one piece: only the lowest external identifier drawn
     size_t region_hidden_parts = 0;     // parts of other region permutations left out (3.96)
     bool distance_field_preview = false; // preview-only material state and camera framing
@@ -461,6 +463,7 @@ public:
 private:
     struct Item {
         std::map<uint32_t, uint32_t> ps_heap_samplers, vs_heap_samplers;
+        uint32_t preview_instances = 1;
         bool heap_chunk = false;
         // Moved, not copied, when items_ grows (std::map's move is not declared noexcept).
         Item() = default;

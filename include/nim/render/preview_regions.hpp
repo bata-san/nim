@@ -7,6 +7,24 @@
 
 namespace nim {
 
+// Some default rows deliberately contain null techniques. For an unqualified
+// preview choose a single authored row, never mix different variants per part.
+inline uint32_t preview_material_permutation(const DynamicModelMaterials& m, const std::set<uint16_t>& required) {
+    uint32_t selected = m.default_permutation;
+    auto coverage = [&](uint32_t row) {
+        return std::ranges::count_if(required, [&](uint16_t v) { return !m.technique(v, row).is_none(); });
+    };
+    auto best = coverage(selected);
+    const size_t limit = std::min<size_t>(m.permutation_count, m.techniques.size());
+    for (uint32_t row = 0; row < limit && size_t(best) < required.size(); ++row) {
+        if (auto n = coverage(row); n > best) {
+            best = n;
+            selected = row;
+        }
+    }
+    return selected;
+}
+
 // A bare model has no spawn state. Group selectors are alternatives even when
 // their vertices, materials and render stages differ. Keep common parts and
 // choose one coherent permutation for related regions (e.g. body and helmet).

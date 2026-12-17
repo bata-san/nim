@@ -155,6 +155,7 @@ struct DynamicModelMaterials {
     // assault_shield, permutation = uesc_elite_assault ..., damage, state (docs/PROGRESS.md 3.92).
     std::vector<std::vector<std::pair<uint32_t, uint32_t>>> part_tags;
     std::vector<std::vector<uint16_t>> technique_conditions;
+    TagHash decorator_group;  // placement owner for models that omit stream 1
     TagHash technique(uint16_t variant, uint32_t permutation,
                       std::span<const std::pair<uint32_t, uint32_t>> tags = {}) const;
 };
@@ -214,6 +215,7 @@ struct DecoratorGroup {
     std::vector<uint32_t> part_offsets;    // by mesh part external_identifier, plus end sentinel
     std::vector<float4> part_distance_thresholds;
     std::vector<DecoratorCluster> clusters;
+    std::vector<uint32_t> cluster_offsets; // compact groups have ranges but no legacy bounds tag
 };
 DecoratorGroup load_decorator_group(PackageManager& pm, TagHash tag);
 IndexBuffer load_index_buffer(PackageManager& pm, TagHash header);

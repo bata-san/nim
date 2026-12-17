@@ -1139,6 +1139,28 @@ PreparedMesh prepare_dynamic_model(PackageManager& pm, TagHash tag, const Dynami
         if (turret_mount) regions = &*turret_mount;
     }
     DynamicModel model = load_dynamic_model(pm, tag);
+    if (materials && permutation < 0 && !regions && spawn_tags.empty() && (!cache || !cache->map_geometry)) {
+        std::set<uint16_t> required;
+        for (const auto& mesh : model.meshes)
+            for (uint8_t stage : kDrawnStages)
+                for (size_t k = mesh.part_range[stage]; k < mesh.part_range[stage + 1] && k < mesh.parts.size(); ++k) {
+                    const auto& p = mesh.parts[k];
+                    if (p.technique.is_none() && p.variant_shader_index < materials->technique_map.size())
+                        required.insert(p.variant_shader_index);
+                }
+        perm = out.permutation = preview_material_permutation(*materials, required);
+        out.inferred_material_row = perm != materials->default_permutation;
+        if (out.inferred_material_row)
+            out.notes.push_back(std::format("preview material row {} (default {} has missing techniques)", perm, materials->default_permutation));
+    }
+    std::optional<DecoratorGroup> decorator;
+    if (materials && !materials->decorator_group.is_none() && out.direct_tfx && (!cache || !cache->map_geometry) &&
+        std::ranges::all_of(model.meshes, [](const auto& mesh) {
+            return mesh.vertex1.is_none() && mesh.input_layout[0] == 26;
+        })) {
+        decorator = load_decorator_group(pm, materials->decorator_group);
+        if (decorator->model != tag) throw std::runtime_error("Decorator owner mismatch");
+    }
     RegionPermutations preview;
     if (!regions && materials && !materials->part_tags.empty() && (!cache || !cache->map_geometry)) {
         preview = preview_regions(*materials, model);
@@ -1180,10 +1202,39 @@ PreparedMesh prepare_dynamic_model(PackageManager& pm, TagHash tag, const Dynami
         if (!any_stage) continue;
         has_gbuffer_parts = true;
         PreparedMesh::Buffers bufs;
+        std::optional<size_t> preview_part;
         try {
             bufs.ib = load_index_buffer(pm, mesh.index);
             bufs.vb0 = load_vertex_buffer(pm, mesh.vertex0);
             if (!mesh.vertex1.is_none()) bufs.vb1 = load_vertex_buffer(pm, mesh.vertex1);
+            if (decorator) {
+                // Preview a bounded sample from one real placement cluster. Each range
+                // references a different source part, not a stack of interchangeable draws.
+                const auto& d = *decorator;
+                const auto& ranges = d.cluster_offsets;
+                std::vector<bool> drawable(d.part_offsets.size());
+                for (size_t p = mesh.part_range[0]; p < std::min<size_t>(mesh.part_range[1], mesh.parts.size()); ++p) {
+                    const auto& part = mesh.parts[p];
+                    if (part.index_count && part.external_identifier < drawable.size())
+                        drawable[part.external_identifier] = true;
+                }
+                for (size_t k = 1; k < ranges.size(); ++k) {
+                    const auto first = ranges[k - 1];
+                    if (first == ranges[k]) continue;
+                    const auto end = std::upper_bound(d.part_offsets.begin(), d.part_offsets.end(), first);
+                    if (end == d.part_offsets.end() || ranges[k] > *end) continue;
+                    const size_t id = size_t(end - d.part_offsets.begin() - 1);
+                    const auto count = std::min(64u, ranges[k] - first);
+                    // Keep source order for equally populated ranges.
+                    if (!drawable[id] || count <= bufs.vb1.data.size() / 16) continue;
+                    preview_part = id;
+                    bufs.vb1.stride = 16;
+                    auto begin = d.instances.data.begin() + size_t(first) * 16;
+                    bufs.vb1.data.assign(begin, begin + count * 16);
+                }
+                if (!preview_part) throw std::runtime_error("No usable decorator cluster");
+                out.decorator_decode = d.decode;
+            }
             if (!mesh.color.is_none()) {
                 try {
                     bufs.color = load_vertex_buffer(pm, mesh.color).data;
@@ -1376,7 +1427,7 @@ PreparedMesh prepare_dynamic_model(PackageManager& pm, TagHash tag, const Dynami
                 for (size_t k = first; k < last; ++k) {
                     const DynamicMeshPart& dp = mesh.parts[k];
                     if (highest && !(dp.lod_category & highest)) continue;
-                    if (hidden[k]) continue;
+                    if (hidden[k] || (preview_part && dp.external_identifier != *preview_part)) continue;
                     // The entity's material variant wins over the part's own technique (goriath binds both,
                     // the variant last).
                     TagHash tech = materials ? materials->technique(dp.variant_shader_index, perm, spawn_tags) : TagHash();
@@ -1445,6 +1496,25 @@ PreparedMesh prepare_dynamic_model(PackageManager& pm, TagHash tag, const Dynami
     out.center = (lo + hi) * 0.5f;
     out.radius = std::max(0.01f, std::sqrt(dot(hi - lo, hi - lo)) * 0.5f);
 
+    if (out.decorator_decode) {
+        const auto& decode = *out.decorator_decode;
+        const auto radius = out.radius;
+        lo = {1e30f, 1e30f, 1e30f};
+        hi = {-1e30f, -1e30f, -1e30f};
+        for (const auto& b : out.buffers) {
+            for (size_t i = 0; i + 16 <= b.vb1.data.size(); i += 16) {
+                int16_t packed[4];
+                std::memcpy(packed, b.vb1.data.data() + i, sizeof(packed));
+                auto value = [&](size_t a) { return std::max(-1.f, packed[a] / 32767.f) * decode[0][a] + decode[1][a]; };
+                const V3 p{value(0), value(1), value(2)};
+                const float r = radius * std::abs(value(3));
+                lo = {std::min(lo.x, p.x-r), std::min(lo.y, p.y-r), std::min(lo.z, p.z-r)};
+                hi = {std::max(hi.x, p.x+r), std::max(hi.y, p.y+r), std::max(hi.z, p.z+r)};
+            }
+        }
+        out.center = (lo + hi) * 0.5f;
+        out.radius = std::max(0.01f, std::sqrt(dot(hi - lo, hi - lo)) * 0.5f);
+    }
     auto& cb = out.model_cb;
     cb[0] = {1, 0, 0, 0};
     cb[1] = {0, 1, 0, 0};
@@ -2019,8 +2089,16 @@ PreparedMesh prepare_static_mesh(PackageManager& pm, TagHash tag, const ChannelV
             out.notes.push_back(std::format("{} special part (stage {}): {}", tag.str(), sp.render_stage, ex.what()));
         }
     }
-    if (std::none_of(pending.begin(), pending.end(), [](const Pending& p) { return p.group.render_stage != kStageShadow; }))
-        throw std::runtime_error("mesh has no G-buffer or transparent groups with a vertex + pixel shader");
+    if (std::none_of(pending.begin(), pending.end(), [](const Pending& p) { return p.group.render_stage != kStageShadow; })) {
+        if (!out.notes.empty()) throw std::runtime_error(out.notes.front());
+        std::set<unsigned> stages;
+        for (const auto& group : mesh.groups) stages.insert(group.render_stage);
+        for (const auto& part : mesh.special_parts) stages.insert(part.render_stage);
+        std::string names;
+        for (auto stage : stages) names += std::format("{}{}", names.empty() ? "" : ", ", stage);
+        throw std::runtime_error(std::format("{}: no colour pass with vertex and pixel shaders (stages: {})",
+                                             tag.str(), names.empty() ? "none" : names));
+    }
     out.lod = 0xFF;
     if (all_lods) out.lod_levels = 0;
 
@@ -2477,6 +2555,20 @@ void StaticMeshScene::add_mesh_parts(Gpu& gpu, PreparedMesh&& mesh, const std::v
     if (!map_geometry_ && mesh.region_hidden_parts)
         material_externs_->note_estimate("preview: one permutation per region, intact state",
                                          "prefer standard/default, then the most widely shared authored option without spawn tags");
+    if (mesh.decorator_decode) {
+        auto& ext = *material_externs_;
+        for (uint32_t i = 0; i < 6; ++i) ext.set(73, 0x20 + i * 16, (*mesh.decorator_decode)[i]);
+        // VS 80AD3DDD uses cb0[81] as translation and cb0[82] as a
+        // quaternion. A zero quaternion collapses every vertex to one point.
+        ext.estimate(73, 0, float4{0, 0, 0, 1}, "standalone decorator: identity parent translation");
+        ext.estimate(73, 16, float4{0, 0, 0, 1}, "standalone decorator: identity parent rotation");
+        ext.zero_when_missing(73, "decorator preview: single placement stream, no indirect buffer indexing");
+        ext.zero_when_missing(48, "decorator preview: no level wind parameters");
+        ext.note_estimate("decorator preview: up to 64 records from one cluster", "standalone sample of the original layout 26 stream");
+    }
+    if (mesh.inferred_material_row)
+        material_externs_->note_estimate("preview: alternate material row",
+                                         "default has null techniques, choose a single row covering the most required variants");
     if (mesh.inferred_dynamic_lod)
         material_externs_->note_estimate("dynamic model alternates: only the lowest external identifier is drawn",
                                          "same material with matching geometry (preview) or approximate bounds and counts (map)");
@@ -2597,11 +2689,15 @@ void StaticMeshScene::add_mesh_parts(Gpu& gpu, PreparedMesh&& mesh, const std::v
         set.cull = cull;
         set.vbv[2] = {inst.gpu, n * 4, 4};
         set.dynamic = mesh.dynamic;
+        // Standalone statics have no map CullGroup. Transparent sorting still needs
+        // the original instance transforms and the model-space centre.
+        if (mesh.dynamic || cull == UINT32_MAX) {
+            set.model_center = mesh.center;
+            set.placements.assign(placements.begin(), placements.end());
+        }
         if (mesh.dynamic) {
             set.model = mesh.tag;
             set.object_cb = placement_constants;
-            set.model_center = mesh.center;
-            set.placements.assign(placements.begin(), placements.end());
             set.sky_order.assign(sky_order.begin(), sky_order.end());
             set.model_channels = model_channels;
             set.exfil_device = mesh.exfil_device;
@@ -2733,6 +2829,8 @@ void StaticMeshScene::add_mesh_parts(Gpu& gpu, PreparedMesh&& mesh, const std::v
         item.part = g.part;
         item.dynamic = mesh.dynamic;
         item.buffers = set_base + g.buffers;
+        if (mesh.decorator_decode && g.input_layout == 26)
+            item.preview_instances = sets_.at(item.buffers).vbv[1].SizeInBytes / 16;
         for (const auto& [key, values] : g.own_cbuffers)
             item.own_cbvs.emplace_back(scope_root_parameter(key.first, key.second),
                                        upload_constants(gpu, values));
@@ -3466,6 +3564,24 @@ void StaticMeshScene::update_materials(Gpu& gpu, uint32_t w, uint32_t h, const V
     // A single model has no map around it: no atmosphere, no overhead visibility map.
     for (uint8_t id : {ext::Atmosphere, rain_extern, uint8_t(rain_extern + 1), uint8_t(rain_extern + 2)})
         if (!ext.zero_policy(id)) ext.zero_when_missing(id, "world state from a map (not loaded): zero");
+    // Water PS uses a projected texture at extern 99 +8, its world-to-UV
+    // matrix at +16 and map-local fields in 68. A standalone preview has
+    // neither a reflection pass nor a surrounding level. Keep the authored
+    // surface shader, with those contributions disabled and a valid sun mask.
+    if (!map_geometry_ && direct_materials_ && render_stage == kStageTransparent && frame_inputs &&
+        std::ranges::any_of(transparent_items_, [&](size_t index) {
+            return std::ranges::any_of(items_[index].ps_material.heap_writes, [](const auto& w) {
+                return w.external && w.kind == TfxHeapKind::Texture &&
+                       (w.extern_id == 68 || (w.extern_id == 99 && w.offset == 1));
+            });
+        })) {
+        ext.copy_block_from(ext::ShadowMask, *frame_inputs);
+        if (!ext.zero_policy(68)) ext.zero_when_missing(68, "standalone water: no map-local field textures or bounds");
+        if (!ext.zero_policy(95)) ext.zero_when_missing(95, "standalone water: map texture at +8 unavailable");
+        if (!ext.zero_policy(99)) ext.zero_when_missing(99, "standalone water: no planar reflection target");
+        ext.set(99, 0x10, vm.vp_abs);
+        ext.note_estimate("standalone water: extern 99 projection", "preview camera, no reflected scene");
+    }
     // PatternBlending: an engine-produced pattern texture whose producer is not decoded.
     if (!ext.zero_policy(pattern_extern)) ext.zero_when_missing(pattern_extern, "pattern-blending engine input (producer not decoded): zero");
     if (!frame_inputs)
@@ -3973,7 +4089,7 @@ void StaticMeshScene::draw_items(Gpu& gpu, ID3D12GraphicsCommandList* cl, uint8_
                 for (uint32_t param : it.object_params) set_cbv(param, object);
                 if (p < it.ps_placement_addresses.size()) set_cbv(0, it.ps_placement_addresses[p]);
                 if (p < it.vs_placement_addresses.size()) set_cbv(6, it.vs_placement_addresses[p]);
-                commands->DrawIndexedInstanced(it.part.index_count, 1, it.part.index_start, 0, 0);
+                commands->DrawIndexedInstanced(it.part.index_count, it.preview_instances, it.part.index_start, 0, 0);
             }
         } else commands->DrawIndexedInstanced(it.part.index_count, instances, it.part.index_start, 0, first_instance);
     };
@@ -3987,7 +4103,7 @@ void StaticMeshScene::draw_items(Gpu& gpu, ID3D12GraphicsCommandList* cl, uint8_
             const auto& it = items_[index];
             if (!item_instances(it)) continue;
             const auto& set = sets_[it.buffers];
-            if (it.dynamic) {
+            if (it.dynamic || set.cull == UINT32_MAX) {
                 if (set.actor >= 0 && !actors_[size_t(set.actor)].rows) continue;
                 if (set.actor >= 0 && size_t(set.actor) < actor_in_view_.size() && actor_in_view_[size_t(set.actor)] != 1) continue;
                 const auto c = set.model_center;
@@ -4049,7 +4165,7 @@ void StaticMeshScene::draw_items(Gpu& gpu, ID3D12GraphicsCommandList* cl, uint8_
                 TransparentProbes probes;
                 if (!entry.sky) {
                     const auto& set = sets_[it.buffers];
-                    if (set.actor >= 0 || set.equipment) {
+                    if (set.actor >= 0 || set.equipment || (!it.dynamic && set.cull == UINT32_MAX)) {
                         probes = lighting->transparent_probes_at(entry.centre);
                     } else {
                         const uint32_t group = it.dynamic ? it.buffers : set.cull;

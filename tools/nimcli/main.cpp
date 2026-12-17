@@ -4156,6 +4156,12 @@ int cmd_decorators(PackageManager& pm, TagHash tag) {
                 if (size_t(part.external_identifier) + 1 >= placements.part_offsets.size())
                     throw std::runtime_error("Missing decorator instance range for mesh part: " + placements.model.str());
         }
+        if (placements.clusters.empty() && !placements.cluster_offsets.empty()) {
+            std::println("{} model {} stream {} | {} instances, {} parts, {} ranges | no per-range bounds",
+                         group.str(), placements.model.str(), placements.instances.data_tag.str(), placements.part_offsets.back(),
+                         placements.part_distance_thresholds.size(), placements.cluster_offsets.size() - 1);
+            continue;
+        }
         const BinaryReader instances(placements.instances.data);
         float max_outside = 0;
         size_t outside = 0;

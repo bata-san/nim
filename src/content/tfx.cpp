@@ -190,7 +190,11 @@ StaticMesh load_static_mesh(PackageManager& pm, TagHash tag) {
     }
     // The updated mesh record added group selectors before the part and buffer vectors.
     const auto new_parts = d.typed_vec_at(0x30, 0x80808627, 12);
-    const bool expanded = new_parts.has_value() || d.typed_vec_at(0x40, 0x80808626, 16).has_value();
+    // Special-only meshes have no typed vector payload. The empty expanded record
+    // still has the selector sentinel at +18, which is NOT a legacy part count.
+    const bool empty_expanded = db.size() == 0x70 && !groups.count && d.u64_at(0x18) == UINT64_MAX &&
+                                !d.u64_at(0x30) && !d.u64_at(0x40);
+    const bool expanded = empty_expanded || new_parts.has_value() || d.typed_vec_at(0x40, 0x80808626, 16).has_value();
     const auto parts = new_parts ? *new_parts : d.vec_at(expanded ? 0x30 : 0x18);
     for (uint64_t i = 0; i < parts.count; ++i) {
         size_t o = parts.data + size_t(i) * 12;
@@ -547,10 +551,12 @@ std::unordered_map<uint32_t, DynamicModelMaterials> index_dynamic_model_material
     // techniques 0x418. The struct sits somewhere inside the component tag, so find it by its
     // model tag and validate the vectors around it.
     std::unordered_map<uint32_t, bool> models;
-    std::vector<TagHash> entities;
+    std::vector<TagHash> entities, decorators;
     for (const auto& info : pm.packages()) {
         Package& p = pm.open(info);
         for (uint32_t i = 0; i < p.entries().size(); ++i) {
+            if (p.entries()[i].type == 8 && p.entries()[i].reference == kClassDecoratorGroup)
+                decorators.push_back(TagHash::make(info.pkg_id, uint16_t(i)));
             if (p.entries()[i].type == 8 && p.entries()[i].reference == kClassDynamicModel)
                 models[TagHash::make(info.pkg_id, uint16_t(i)).value] = true;
             if (p.entries()[i].type == 8 && p.entries()[i].reference == 0x8080BAAD)
@@ -708,6 +714,23 @@ std::unordered_map<uint32_t, DynamicModelMaterials> index_dynamic_model_material
         } catch (...) {
         }
     }
+    // Index only the owner here. Fetch the large placement stream on demand.
+    for (auto tag : decorators) {
+        try {
+            const auto bytes = pm.read(tag);
+            const TagReader group(bytes);
+            const auto rows = group.vec_at(8);
+            if (rows.count != 1 || rows.element_class != 0x80808598) continue;
+            const TagHash ref = group.tag_at(rows.data);
+            const auto* entry = pm.entry(ref);
+            if (!entry || entry->reference != 0x80808599) continue;
+            const auto model_bytes = pm.read(ref);
+            const auto model = TagReader(model_bytes).tag_at(8);
+            if (models.contains(model.value)) out[model.value].decorator_group = tag;
+        } catch (const std::runtime_error&) {
+            // An invalid optional placement must not prevent indexing other models.
+        }
+    }
     return out;
 }
 
@@ -739,10 +762,12 @@ DecoratorGroup load_decorator_group(PackageManager& pm, TagHash tag) {
     const TagReader source(stream);
     DecoratorGroup result;
     result.model = TagReader(model).tag_at(0x08);
-    const auto decode = read_class(source.tag_at(0x14), 0x80808586);
+    // Compact 8080858B drops the eight bytes before the three tag references.
+    const size_t decode_offset = stream.size() == 0x18 ? 0x0C : 0x14;
+    const auto decode = read_class(source.tag_at(decode_offset), 0x80808586);
     const BinaryReader constants(decode);
     for (size_t i = 0; i < result.decode.size(); ++i) constants.copy_at(i * 16, result.decode[i]);
-    const TagHash header = source.tag_at(0x18);
+    const TagHash header = source.tag_at(decode_offset + 4);
     const auto* entry = pm.entry(header);
     if (!entry || entry->type != 32 || entry->subtype != 4)
         throw std::runtime_error("Invalid decorator vertex header: " + header.str());
@@ -766,7 +791,8 @@ DecoratorGroup load_decorator_group(PackageManager& pm, TagHash tag) {
         return values;
     };
     result.part_offsets = offsets(0x18);
-    const auto cluster_offsets = offsets(0x38);
+    result.cluster_offsets = offsets(0x38);
+    const auto& cluster_offsets = result.cluster_offsets;
     const auto settings_bytes = read_class(TagReader(model).tag_at(0x30), 0x8080859B);
     const TagReader settings(settings_bytes);
     const auto distances = checked_table(settings, 0x18, 0x80800090, sizeof(float4));
@@ -781,6 +807,7 @@ DecoratorGroup load_decorator_group(PackageManager& pm, TagHash tag) {
             throw std::runtime_error("Invalid decorator distance thresholds: " + tag.str());
     }
 
+    if (stream.size() == 0x18 && !group.u32_at(0x4C)) return result;
     const auto bounds_bytes = read_class(group.tag_at(0x4C), 0x8080A7F5);
     const TagReader bounds(bounds_bytes);
     constexpr size_t kBoundsStride = 48;

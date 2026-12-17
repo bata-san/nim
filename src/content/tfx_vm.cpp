@@ -42,8 +42,8 @@ constexpr OpInfo describe_op(uint8_t op) {
     case 0x4C: return {"push_extern_mat4", 3}; case 0x4D: return {"push_extern_texview", 3};
     case 0x4E: return {"push_extern_u32", 3}; case 0x4F: return {"push_extern_uav", 3};
     case 0x50: return {"unk50", 1};      case 0x51: return {"push_from_output", 2};
-    case 0x53: return {"pop_output", 2}; case 0x54: return {"pop_output_unk", 2};
-    case 0x55: return {"pop_output_mat4", 2};
+    case 0x53: return {"pop_output", 2}; case 0x54: return {"pop_output_wide", 3};
+    case 0x55: return {"pop_output_mat4", 2}; case 0x56: return {"pop_output_mat4_wide", 3};
     case 0x57: return {"push_temp", 2};  case 0x58: return {"pop_temp", 2};
     case 0x59: return {"pop_texview", 2}; case 0x5B: return {"pop_srv_view", 2}; case 0x5A: return {"unk5a", 2};
     case 0x5D: return {"pop_sampler", 2}; case 0x5E: return {"pop_uav", 2};
@@ -583,10 +583,11 @@ TfxResult run_tfx(std::span<const uint8_t> bc, std::span<const float4> constants
             break;
         case 0x51: vm.push(vm.output(a1)); break;
         case 0x53: vm.output(a1) = vm.pop(); break;
-        case 0x54: note(name); break;
-        case 0x55: {
+        case 0x54: vm.output(a1 | (size_t(a2) << 8)) = vm.pop(); break;
+        case 0x55: case 0x56: {
+            const size_t base = a1 | (size_t(a2) << 8);
             float4 w = vm.pop(), z = vm.pop(), y = vm.pop(), x = vm.pop();
-            vm.output(a1) = x; vm.output(a1 + 1u) = y; vm.output(a1 + 2u) = z; vm.output(a1 + 3u) = w;
+            vm.output(base) = x; vm.output(base + 1) = y; vm.output(base + 2) = z; vm.output(base + 3) = w;
             break;
         }
         case 0x57: if (a1 >= 16) throw std::runtime_error("TFX temp slot"); vm.push(vm.temp[a1]); break;

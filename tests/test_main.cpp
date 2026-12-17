@@ -118,6 +118,36 @@ int main() {
         CHECK(rejects_definition());  // the section boundary falls within a field instruction
     }
 
+    {
+        DynamicModelMaterials m;
+        m.technique_map = {{3, 0, 0}, {3, 3, 0}};
+        m.permutation_count = 3;
+        m.default_permutation = 2;
+        m.techniques = {TagHash(1), TagHash(2), TagHash(), TagHash(), TagHash(3), TagHash(4)};
+        CHECK(preview_material_permutation(m, {0, 1}) == 1);
+        CHECK(preview_material_permutation(m, {1}) == 2);
+        CHECK(preview_material_permutation(m, {7}) == 2);
+    }
+    {
+        const std::vector<uint8_t> program{
+            0x42, 0, 0, 0x54, 0x13, 1,
+            0x42, 0, 0, 0x42, 1, 0, 0x42, 2, 0, 0x42, 3, 0, 0x56, 0x1B, 1,
+        };
+        const std::vector<float4> k{{1}, {2}, {3}, {4}};
+        std::vector<float4> out(287);
+        auto decoded = decode_heap_tfx(program);
+        CHECK(run_tfx(decoded.values, k, out).unsupported.empty());
+        CHECK(out[275] == k[0]);
+        CHECK(out[19] == float4{} && out[27] == float4{});
+        for (size_t i = 0; i < 4; ++i) CHECK(out[283 + i] == k[i]);
+        bool truncated = false, overflow = false;
+        try { decode_heap_tfx(std::span(program).first(program.size() - 1)); }
+        catch (const std::runtime_error&) { truncated = true; }
+        try { run_tfx(decoded.values, k, std::span(out).first(286)); }
+        catch (const std::runtime_error&) { overflow = true; }
+        CHECK(truncated && overflow);
+    }
+
     // Direct heap writes use 16-bit operands and do not enter the numeric VM.
     {
         const std::vector<uint8_t> program{
